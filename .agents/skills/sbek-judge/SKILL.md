@@ -53,8 +53,8 @@ broken page gets scored as working. If your agent cannot view images, say so
 explicitly in `area_notes` and lower your confidence accordingly — do not
 silently judge blind.
 
-Then write `runs/<stamp>/judgements/<area>.json` — one item per non-manual
-rubric id in the brief, no ids invented:
+Then compose your verdicts — one item per non-manual rubric id in the brief, no
+ids invented — and submit them (do not write the file yourself; see below):
 
 ```json
 {
@@ -69,6 +69,24 @@ rubric id in the brief, no ids invented:
   "area_notes": "..."
 }
 ```
+
+Write that to a scratch file and submit it:
+
+```bash
+npx --no-install tsx src/cli.ts judge-submit --area call-for-papers --file /tmp/verdicts.json
+```
+
+**Submit; do not write `judgements/<area>.json` directly.** More than one
+dispatcher can end up pointed at the same run, and a dispatcher decides what to
+judge by asking whether that file exists — a file that only appears when a judge
+*finishes*, five to ten minutes in. Anything looking during that window sees an
+unjudged area and sends another judge. Several judges, one path, last writer
+wins, and nothing reports it. `judge-submit` validates your JSON while you can
+still fix it and refuses to overwrite a judgement someone else already landed.
+
+**A refusal is the guard working.** Report it and stop; do not `--force` past it,
+and do not delete the existing judgement to make room for yours. If you think
+what is already there is wrong, say so to whoever is coordinating the run.
 
 Repeat for each area before scoring.
 

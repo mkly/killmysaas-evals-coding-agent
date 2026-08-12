@@ -16,6 +16,7 @@
     "judge-brief": "tsx src/cli.ts judge-brief",
     "score": "tsx src/cli.ts score",
     "smoke": "tsx scripts/browser-smoke.mts",
+    "smoke:claims": "tsx scripts/claim-smoke.mts",
     "setup:sessionboard": "tsx scripts/setup-sessionboard.mts",
     "list": "tsx src/cli.ts list",
     "eval": "tsx src/cli.ts run",

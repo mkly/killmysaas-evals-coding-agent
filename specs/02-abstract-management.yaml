@@ -26,6 +26,9 @@ scenarios:
   - id: ABS-S1
     name: Speaker seeds submissions with a co-author
     persona: speaker
+    # Step 1 reopens the CFP window that CFP-S4 closed, so this area cannot run
+    # alongside call-for-papers — only after it.
+    mutates_global: [cfp-window]
     steps: |
       1. Navigate to the target site. Find the public call-for-papers / submission area —
          it may be called Apply, CFP, Submit a talk, Call for Speakers, Submissions, or

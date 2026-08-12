@@ -183,6 +183,11 @@ scenarios:
   - id: CFP-S4
     name: Organizer decides, notifies, hands off, and closes the CFP
     persona: organizer
+    # Step 5 pushes the CFP close date into the past to prove the portal blocks
+    # late submissions. That is an app-wide setting: ABS-S1 needs the portal
+    # open and pushes the same date back into the future. Sequentially those two
+    # are an ordering; concurrently they are a coin flip.
+    mutates_global: [cfp-window]
     steps: |
       1. Sign in as the organizer Jordan Alvarez and open the "Taming 40-Minute CI"
          submission. Verify Sam Whitfield's review is visible — the rating of 4 and his

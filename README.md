@@ -50,7 +50,7 @@ The kit has one set of specs, one browser layer, one scoring model, and **two dr
 | Needs | `ANTHROPIC_API_KEY`, ~$2–10/run | no API key, no per-run cost |
 | Good for | unattended batch grading | interactive grading, debugging a submission, no-key environments |
 
-The [harness path](#running-it-from-inside-claude-code--codex) is below the API quick start.
+The [harness path](#running-it-from-inside-claude-code--codex) is below the API quick start. When wall clock matters, it also fans out across concurrent workers — see [Running it in parallel](#running-it-in-parallel).
 
 ## Requirements
 
@@ -142,11 +142,119 @@ That creates `runs/<timestamp>/`, remembers it in `.sbek-current-run`, and print
 
 3. **Score:** `pnpm run sbek -- score` validates every judgement against the schema and writes `report.json`, `report.html`, and `manual-checklist.md`. Unjudged areas count as `cannot_judge` rather than disappearing, so coverage stays honest; `finalize` folds in manual verdicts exactly as on the API path.
 
-The workflow ships as two agent skills in `.agents/skills/` — `sbek-browse` (gather evidence) and `sbek-judge` (judge and score) — plus [`AGENTS.md`](AGENTS.md) for agents that read instructions from a file rather than skills. `.claude/skills/` symlinks to `.agents/skills/` so Claude Code finds them without a duplicate copy.
+The workflow ships as three agent skills in `.agents/skills/` — `sbek-browse` (gather evidence), `sbek-judge` (judge and score), and `sbek-parallel` (run both across concurrent workers) — plus [`AGENTS.md`](AGENTS.md) for agents that read instructions from a file rather than skills. `.claude/skills/` symlinks to `.agents/skills/` so Claude Code finds them without a duplicate copy.
 
 The MCP server is `npx --no-install tsx src/mcp.ts` over stdio, run with this repo as the working directory; `.mcp.json` has it in the standard format.
 
 The MCP server enforces the same guardrails as the API path — off-origin navigation is refused, screenshots are captured automatically on every URL change, and a pre-authenticated scenario that hits a login wall twice is halted as `blocked` rather than reporting real features as missing.
+
+## Running it in parallel
+
+**What it buys: wall clock.** A sequential browse walks 18 scenarios end to
+end, at roughly eight minutes of agent time each. `lanes` splits the feature
+areas across concurrent workers, and on the shipped specs the longest lane —
+the critical path — is 7 scenarios. Judging stops being a tail entirely: an
+area is judged the moment its own evidence is complete, while other lanes are
+still browsing. Roughly 2.6×.
+
+**It is the same eval.** Same specs, same scenarios, same rubrics, same
+evidence layout on disk, same judge, same report. Nothing is skipped or
+sampled; no fidelity is traded for speed. `score`, `rescore` and `finalize`
+cannot tell a parallel run from a sequential one, `--lanes 1` *is* the
+sequential run you already know, and the API path (`sbek run`) is untouched.
+
+**How it runs: three commands.**
+
+```bash
+pnpm run sbek -- lanes --lanes 3          # split the areas; prints a command per lane
+pnpm run sbek -- judge-plan               # re-run as areas complete; one judge per area
+pnpm run sbek -- score                    # once, at the end
+```
+
+`--lanes N` is yours to pick: more lanes buy wall clock, fewer are gentler on
+the app under test. By default **nothing is spawned** — `lanes` writes each
+worker's brief to a file and prints a ready command per worker (rendered with
+the `claude` CLI as the example). Paste them into terminal tabs, tmux panes, a
+CI matrix, whatever you already have: no particular terminal, multiplexer, or
+agent CLI is assumed. To have the workers launched for you, pass `--dispatch`
+with a preset — `claude`, `codex`, `opencode`, `tmux`, `iterm`, `c11` — or
+your own command template containing `{brief}`, `{lane}`, `{run}` and `{cwd}`,
+so a harness this kit has never heard of needs no change here.
+
+### Why the critical path is 7, not 3
+
+Two rules decide what may run beside what, and they are why a parallel run is
+*correct*, not merely fast.
+
+**The unit is the area, not the scenario.** Scenarios inside an area are written
+to follow each other — CFP-S3 verifies the proposals CFP-S2 submitted — so an
+area goes to one lane whole.
+
+**Areas that write the same app-wide setting share a lane.** Scenarios declare
+what they mutate:
+
+```yaml
+- id: CFP-S4
+  mutates_global: [cfp-window]
+```
+
+CFP-S4 pushes the CFP close date into the past to prove the portal blocks late
+submissions; ABS-S1 pushes it back into the future because it needs the portal
+open. Sequentially that is an ordering the specs already assume. Concurrently
+it is a coin flip that scores both areas wrong — silently, with neither verdict
+looking odd. So `lanes` glues areas that share a resource name into one lane,
+in spec order, and says so in the printed plan. That is why asking for six
+lanes on the shipped specs plans five, and why the critical path is the 7
+scenarios of call-for-papers and abstract-management run in order, rather than
+the 3-per-lane a perfect six-way split would suggest.
+
+Under the hood, two environment variables carry the parallelism, and
+`--dispatch` sets both: `SBEK_RUN_DIR` pins a worker to the shared run
+directory (without it a lane starts its own and the evidence ends up split),
+and `SBEK_LANE` names the worker when two lanes reach for the same scenario.
+`start_scenario` claims each scenario exclusively — a second lane is told who
+holds it rather than overwriting its screenshots — and a claim left behind by a
+crashed lane is taken over automatically.
+
+**Judging parallelises more simply than browsing.** Areas share no state, the
+evidence is frozen once written, and each judge submits one judgement — so
+judging completed areas while other lanes are still browsing is free wall clock.
+`judge-plan` is safe to re-run as often as you like, including on a timer.
+
+That safety is not free, and it is worth knowing why. Judging takes five to ten
+minutes, and `judgements/<area>.json` appears only when a judge *finishes*. So
+anything that decides what to dispatch by testing for that file re-dispatches
+the same area on every poll for the entire time a judge is working — three
+judges, one output path, last writer wins, and no sign anywhere that it
+happened. `judge-plan` therefore claims an area at the moment it dispatches it,
+and reports `judge in flight` instead of starting a second judge. A judge that
+dies holds its claim for 40 minutes and then the area frees up; `--rejudge`
+re-dispatches an area that already has a verdict.
+
+Judges submit through the CLI rather than writing the file directly:
+
+```bash
+pnpm run sbek -- judge-submit --area <slug> --file verdicts.json
+```
+
+which validates the schema while the judge can still fix it, and **refuses to
+overwrite a judgement another judge already finished** (`--force` overrides,
+deliberately). If more than one judge is ever dispatched for an area, `score`
+says so next to that area's result rather than quietly reporting whichever
+verdict landed last.
+
+### What it costs
+
+The lanes share one application under test. Edits scoped to their own records
+are fine; `mutates_global` handles the app-wide settings. What remains is that a
+lane's data changes under it while other lanes work — so a lane reports a defect
+only when its own actions produce a wrong result, never because a list grew
+while it was looking away. Judges see one area's evidence and are unaffected.
+
+Never reset or reseed the app mid-run: one click on a submission's reset control
+destroys every lane's evidence at once. The shipped lane brief says so. If a
+submission cannot tolerate concurrent use at all, give each lane its own
+instance and point them at different URLs, or run `--lanes 1`.
 
 ## Useful flags
 

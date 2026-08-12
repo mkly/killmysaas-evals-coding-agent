@@ -4,12 +4,13 @@ This repo grades third-party clones of SessionBoard (event call-for-papers /
 speaker & session management). You can run the whole evaluation yourself, with
 no Anthropic API key: **you** are the browser agent and **you** are the judge.
 
-The same workflow is packaged as two skills in `.agents/skills/`:
+The same workflow is packaged as three skills in `.agents/skills/`:
 
 | skill | what it does |
 |---|---|
 | `.agents/skills/sbek-browse/SKILL.md` | phase 1 — drive the browser, gather evidence |
 | `.agents/skills/sbek-judge/SKILL.md` | phases 2–3 — read the evidence, judge, score |
+| `.agents/skills/sbek-parallel/SKILL.md` | run phases 1–2 across concurrent workers, one run directory |
 
 `.claude/skills/` symlinks to them so Claude Code discovers them without a second
 copy; point any other agent at `.agents/skills/` directly.
@@ -185,17 +186,57 @@ Manual items (emails actually arriving, calendar exports, second-account
 visibility) go to `manual-checklist.md`; a human fills `manual-results.json`,
 then `pnpm run sbek -- finalize --run runs/<stamp>` folds them in.
 
+## Running the phases in parallel
+
+Phases 1 and 2 both fan out, and the whole run stays one run directory — same
+specs, same rubrics, same judge, same report, so `score` cannot tell a parallel
+run from a sequential one, and `--lanes 1` is the sequential run. On the
+shipped specs the critical path drops from 18 scenarios to 7:
+
+```bash
+pnpm run sbek -- lanes --lanes 3        # phase 1 across concurrent lanes
+pnpm run sbek -- judge-plan             # phase 2, one worker per completed area
+pnpm run sbek -- score                  # phase 3, once, at the end
+```
+
+Both commands print a command per worker and spawn nothing by default — no
+particular terminal, multiplexer, or agent CLI is assumed. Pass
+`--dispatch claude|codex|opencode|tmux|iterm|c11`, or your own template
+containing `{brief}`, `{lane}`, `{run}` and `{cwd}`, to have them launched for
+you. Workers need `SBEK_RUN_DIR` (pins them to the shared run) and `SBEK_LANE`
+(names them in claim conflicts); `--dispatch` sets both.
+
+The area is the unit — scenarios within an area build on each other. Areas whose
+scenarios declare the same `mutates_global` resource share a lane in spec order,
+because they write the same app-wide setting: CFP-S4 closes the CFP window and
+ABS-S1 reopens it, so running those two areas concurrently scores both wrong.
+
+`judge-plan` claims each area as it dispatches it, so re-running it while judges
+are working reports `judge in flight` rather than starting a second judge on the
+same area. Judging takes minutes and `judgements/<area>.json` only appears at
+the end, so anything that dispatches on "no judgement file yet" re-dispatches
+every poll — several judges, one output path, last writer wins, silently. If you
+wrap `judge-plan` in a loop of your own, let the claim decide, not the file.
+Judges submit with `judge-submit`, which validates the schema and refuses to
+overwrite an area another judge already finished.
+
+If you are orchestrating, orchestrate only: launch the workers, then `score`
+once every area has a judgement. Judging in a session that browsed is the bias
+the fresh-session rule exists to prevent, and scoring before the last area lands
+bakes `cannot_judge` into the report. Full detail: the `sbek-parallel` skill.
+
 ## Repo orientation
 
 | Path | What it is |
 |---|---|
 | `specs/*.yaml` | the rubrics and scenario scripts — the source of truth for what is graded |
+| `src/lanes.ts`, `src/dispatch.ts` | parallel planning: area→lane packing, global-resource constraints, worker launch |
 | `docs/` | what each feature area is supposed to do; rubric ids trace back here |
 | `src/mcp.ts` | the MCP server you drive; holds one browser open across tool calls |
 | `src/browser.ts` | the Playwright layer: snapshots, refs, containment, screenshots |
 | `src/brief.ts`, `src/tools.ts` | prompts and tool definitions shared by both drive paths |
 | `src/evidence.ts`, `src/judgement.ts` | the run-directory contract and judge schema |
-| `src/cli.ts` | `list` / `survey` / `plan` / `judge-brief` / `score` / `auth` / `rescore` / `finalize` / `run` |
+| `src/cli.ts` | `list` / `survey` / `plan` / `lanes` / `judge-plan` / `judge-brief` / `judge-submit` / `score` / `auth` / `rescore` / `finalize` / `run` |
 | `src/survey.ts` | Phase 0 presence check: agent-browser crawl, `survey_terms` matching |
 | `src/agent.ts`, `src/judge.ts` | the API path — only these two call Anthropic |
 
