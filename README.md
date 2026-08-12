@@ -50,7 +50,7 @@ The kit has one set of specs, one browser layer, one scoring model, and **two dr
 | Needs | `ANTHROPIC_API_KEY`, ~$2–10/run | no API key, no per-run cost |
 | Good for | unattended batch grading | interactive grading, debugging a submission, no-key environments |
 
-The [harness path](#running-it-from-inside-claude-code--codex) is below the API quick start.
+The [harness path](#running-it-from-inside-claude-code--codex) is below the API quick start. When wall clock matters, it also fans out across concurrent workers — see [Running it in parallel](#running-it-in-parallel).
 
 ## Requirements
 
@@ -150,17 +150,41 @@ The MCP server enforces the same guardrails as the API path — off-origin navig
 
 ## Running it in parallel
 
-A sequential browse is eighteen scenarios end to end, and the wall clock is what
-stops people running the kit twice. `lanes` splits the areas across concurrent
-workers writing into one shared run directory; `judge-plan` fans the judging out
-one worker per area. Evidence layout is unchanged, so `score`, `rescore`,
-`finalize` and the HTML report cannot tell a parallel run from a sequential one.
+**What it buys: wall clock.** A sequential browse walks 18 scenarios end to
+end, at roughly eight minutes of agent time each. `lanes` splits the feature
+areas across concurrent workers, and on the shipped specs the longest lane —
+the critical path — is 7 scenarios. Judging stops being a tail entirely: an
+area is judged the moment its own evidence is complete, while other lanes are
+still browsing. Roughly 2.6×.
+
+**It is the same eval.** Same specs, same scenarios, same rubrics, same
+evidence layout on disk, same judge, same report. Nothing is skipped or
+sampled; no fidelity is traded for speed. `score`, `rescore` and `finalize`
+cannot tell a parallel run from a sequential one, `--lanes 1` *is* the
+sequential run you already know, and the API path (`sbek run`) is untouched.
+
+**How it runs: three commands.**
 
 ```bash
-pnpm run sbek -- lanes --lanes 3          # plan; prints a command per lane
-pnpm run sbek -- judge-plan               # once areas have complete evidence
+pnpm run sbek -- lanes --lanes 3          # split the areas; prints a command per lane
+pnpm run sbek -- judge-plan               # re-run as areas complete; one judge per area
 pnpm run sbek -- score                    # once, at the end
 ```
+
+`--lanes N` is yours to pick: more lanes buy wall clock, fewer are gentler on
+the app under test. By default **nothing is spawned** — `lanes` writes each
+worker's brief to a file and prints a ready command per worker (rendered with
+the `claude` CLI as the example). Paste them into terminal tabs, tmux panes, a
+CI matrix, whatever you already have: no particular terminal, multiplexer, or
+agent CLI is assumed. To have the workers launched for you, pass `--dispatch`
+with a preset — `claude`, `codex`, `opencode`, `tmux`, `iterm`, `c11` — or
+your own command template containing `{brief}`, `{lane}`, `{run}` and `{cwd}`,
+so a harness this kit has never heard of needs no change here.
+
+### Why the critical path is 7, not 3
+
+Two rules decide what may run beside what, and they are why a parallel run is
+*correct*, not merely fast.
 
 **The unit is the area, not the scenario.** Scenarios inside an area are written
 to follow each other — CFP-S3 verifies the proposals CFP-S2 submitted — so an
@@ -176,25 +200,21 @@ what they mutate:
 
 CFP-S4 pushes the CFP close date into the past to prove the portal blocks late
 submissions; ABS-S1 pushes it back into the future because it needs the portal
-open. Sequentially that is a deliberate ordering the specs assume. Concurrently
-it is a coin flip that scores both areas wrong. `lanes` keeps such areas in one
-lane, in spec order, and tells you it did — which is why asking for six lanes on
-the shipped specs plans five, with a critical path of seven scenarios rather
-than eighteen.
+open. Sequentially that is an ordering the specs already assume. Concurrently
+it is a coin flip that scores both areas wrong — silently, with neither verdict
+looking odd. So `lanes` glues areas that share a resource name into one lane,
+in spec order, and says so in the printed plan. That is why asking for six
+lanes on the shipped specs plans five, and why the critical path is the 7
+scenarios of call-for-papers and abstract-management run in order, rather than
+the 3-per-lane a perfect six-way split would suggest.
 
-**Who launches the workers is your choice.** By default nothing is spawned: the
-commands are printed for you to paste wherever you like. `--dispatch` takes a
-preset — `claude`, `codex`, `opencode`, `tmux`, `iterm`, `c11` — or your own
-command template containing `{brief}`, `{lane}`, `{run}` and `{cwd}`, so an
-unlisted harness needs no change here.
-
-Two environment variables carry the parallelism, and `--dispatch` sets both:
-`SBEK_RUN_DIR` pins a worker to the shared run directory (without it a lane
-starts its own and the evidence ends up split), and `SBEK_LANE` names the worker
-when two lanes reach for the same scenario. `start_scenario` claims each
-scenario exclusively — a second lane is told who holds it rather than
-overwriting its screenshots — and a claim left behind by a crashed lane is taken
-over automatically.
+Under the hood, two environment variables carry the parallelism, and
+`--dispatch` sets both: `SBEK_RUN_DIR` pins a worker to the shared run
+directory (without it a lane starts its own and the evidence ends up split),
+and `SBEK_LANE` names the worker when two lanes reach for the same scenario.
+`start_scenario` claims each scenario exclusively — a second lane is told who
+holds it rather than overwriting its screenshots — and a claim left behind by a
+crashed lane is taken over automatically.
 
 **Judging parallelises more simply than browsing.** Areas share no state, the
 evidence is frozen once written, and each judge writes one file — so judging

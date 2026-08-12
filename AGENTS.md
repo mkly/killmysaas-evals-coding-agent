@@ -188,7 +188,10 @@ then `pnpm run sbek -- finalize --run runs/<stamp>` folds them in.
 
 ## Running the phases in parallel
 
-Phases 1 and 2 both fan out, and the whole run stays one run directory:
+Phases 1 and 2 both fan out, and the whole run stays one run directory — same
+specs, same rubrics, same judge, same report, so `score` cannot tell a parallel
+run from a sequential one, and `--lanes 1` is the sequential run. On the
+shipped specs the critical path drops from 18 scenarios to 7:
 
 ```bash
 pnpm run sbek -- lanes --lanes 3        # phase 1 across concurrent lanes
@@ -196,7 +199,8 @@ pnpm run sbek -- judge-plan             # phase 2, one worker per completed area
 pnpm run sbek -- score                  # phase 3, once, at the end
 ```
 
-Both commands print a command per worker and spawn nothing by default. Pass
+Both commands print a command per worker and spawn nothing by default — no
+particular terminal, multiplexer, or agent CLI is assumed. Pass
 `--dispatch claude|codex|opencode|tmux|iterm|c11`, or your own template
 containing `{brief}`, `{lane}`, `{run}` and `{cwd}`, to have them launched for
 you. Workers need `SBEK_RUN_DIR` (pins them to the shared run) and `SBEK_LANE`

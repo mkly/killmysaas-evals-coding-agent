@@ -5,10 +5,12 @@ description: Run a sbek eval in parallel — split the feature areas across conc
 
 # Running an eval in parallel
 
-A sequential run walks eighteen scenarios end to end. Lanes cut that to the
-longest single lane, and judging overlaps the tail of the browse instead of
-queueing behind it. Same run directory, same evidence layout, same report —
-`score` cannot tell which way the evidence was gathered.
+A sequential run walks eighteen scenarios end to end, at roughly eight minutes
+each. Lanes cut that to the longest single lane — seven scenarios on the
+shipped specs, roughly 2.6× faster — and judging overlaps the tail of the
+browse instead of queueing behind it. Same specs, same rubrics, same run
+directory, same evidence layout, same report — `score` cannot tell which way
+the evidence was gathered, and `--lanes 1` is the sequential run.
 
 You are the orchestrator. You plan the lanes, launch the workers, and score
 once at the end. **You do not browse or judge yourself** — a worker that is also

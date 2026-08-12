@@ -61,19 +61,22 @@ The agent already in your session does the browsing and the judging:
   score [--run <dir>]          Validate judgements/*.json and build the report
       [--areas a,b,c]
 
-Run it in parallel. A sequential browse is ~18 scenarios end to end; lanes cut
-that to the longest single lane, and judging overlaps the tail of the browse:
+Run it in parallel. Same specs, same judge, same evidence layout, same report —
+score cannot tell a parallel run from a sequential one, and --lanes 1 is the
+sequential run. On the shipped specs the critical path drops from 18 scenarios
+to 7 (roughly 2.6x), and finished areas are judged while other lanes browse:
   lanes [--lanes N]            Split the areas across N lanes (default 3), write a
       [--run <dir>]            brief per lane, and print the command to start each.
-      [--dispatch <how>]       Areas that write the same app-wide setting stay in
-      [--json]                 one lane, in order, so the sequencing the specs
+      [--dispatch <how>]       Areas that write the same app-wide setting share a
+      [--json]                 lane, in spec order, so the ordering the specs
                                already assume survives being parallelised.
   judge-plan [--run <dir>]     Which areas have complete evidence and are not yet
-      [--dispatch <how>]       judged — one fresh session per area. Safe to run
+      [--dispatch <how>]       judged — one fresh session per area. Safe to re-run
       [--json]                 while other areas are still being browsed.
 
-  --dispatch decides who launches the workers. Omit it and nothing is spawned:
-  the commands are printed for you to paste wherever you like. Otherwise pass a
+  --dispatch decides who launches the workers; no particular terminal,
+  multiplexer, or agent CLI is assumed. Omit it and nothing is spawned: the
+  commands are printed for you to paste wherever you like. Otherwise pass a
   preset — print | claude | codex | opencode | tmux | iterm | c11 — or your own
   command template containing {brief}, {lane}, {run}, {cwd}.
 
@@ -274,7 +277,7 @@ async function main() {
 
     if (!template) {
       console.log(`\nLane briefs written to ${briefDir}/`);
-      console.log(`\nStart each lane in its own terminal (any harness — these are plain commands):\n`);
+      console.log(`\nStart each lane in its own terminal — shown with the claude CLI, but any harness\nthat can read the brief file works:\n`);
       targets.forEach((t, i) => {
         console.log(`  # ${t.id}`);
         console.log(`  SBEK_RUN_DIR=${runDir} SBEK_LANE=${t.id} \\`);
@@ -365,7 +368,7 @@ async function main() {
 
     if (!template) {
       console.log(`\n${pending.length} area(s) ready to judge. Briefs written to ${briefDir}/`);
-      console.log(`\nRun each in a SEPARATE, FRESH session — one per area:\n`);
+      console.log(`\nRun each in a SEPARATE, FRESH session — one per area (shown with the claude CLI;\nany harness that can read the brief file works):\n`);
       targets.forEach((t, i) => console.log(`  ${cmds[i]}\n`));
       console.log(
         `Judging in the session that did the browsing is the one thing to avoid: you remember\n` +
