@@ -57,6 +57,21 @@ export interface Scenario {
   success_signals?: string[];
   /** Skip unless credentials for this persona were provided in config. */
   requires_credentials?: boolean;
+  /**
+   * Named app-wide resources this scenario writes — settings that are global to
+   * the submission rather than scoped to one record, so a second scenario
+   * touching the same name concurrently would see the other's edit.
+   *
+   * CFP-S4 pushes the CFP close date into the past to prove the portal blocks
+   * late submissions; ABS-S1 pushes it back into the future because it needs an
+   * open portal. Run sequentially those two are a deliberate ordering. Run in
+   * parallel they are a coin flip, and both areas score wrong.
+   *
+   * `sbek lanes` keeps areas that share a resource name in the same lane, in
+   * spec order, so the ordering the specs already assume survives being
+   * parallelised. Nothing here affects scoring.
+   */
+  mutates_global?: string[];
 }
 
 export interface Spec {
@@ -250,6 +265,13 @@ export interface EvalConfig {
   judgeModel?: string;
   maxTurnsPerScenario?: number;
   headless?: boolean;
+  /**
+   * How many lanes `sbek lanes` plans by default. Raise it to spend more
+   * machines/agents on wall clock, lower it to be gentle on the submission
+   * under test. Areas that write the same app-wide setting share a lane
+   * regardless, so the effective count can come back lower than asked.
+   */
+  lanes?: number;
   /** Extra free-text context about the submission (e.g. "signup is open, seed data preloaded"). */
   submissionNotes?: string;
 }

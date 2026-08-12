@@ -29,7 +29,14 @@ import { loadConfig, newRunDir } from "./config.js";
 import { loadFixtures, loadSpecs, FIXTURES_DIR } from "./specs.js";
 import { browseGuidance, scenarioBrief } from "./brief.js";
 import { TOOL_DEFS } from "./tools.js";
-import { CURRENT_RUN_FILE, readCurrentRun, writeCurrentRun } from "./runstate.js";
+import {
+  CURRENT_RUN_FILE,
+  claimScenario,
+  pinnedRunDir,
+  readCurrentRun,
+  releaseClaim,
+  writeCurrentRun,
+} from "./runstate.js";
 import type { EvalConfig, Scenario, ScreenshotRef, Spec, TranscriptEntry } from "./types.js";
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "… (truncated)" : s);
@@ -54,6 +61,13 @@ interface Session {
 }
 
 let session: Session | null = null;
+
+/**
+ * Which lane this server is. One `session` variable means one scenario per
+ * process, which is the whole reason lanes are separate processes: the name
+ * only has to identify this one in claim conflicts and log lines.
+ */
+const LANE = process.env.SBEK_LANE?.trim() || `pid-${process.pid}`;
 
 function config(): EvalConfig {
   return loadConfig({
@@ -114,9 +128,29 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
 
   const cfg = config();
   const runDir = String(input.run_dir ?? "") || readCurrentRun() || newRunDir();
-  writeCurrentRun(runDir);
+  // A pinned lane must not touch the shared pointer: several lanes rewriting it
+  // is exactly the race the pin exists to remove.
+  if (!pinnedRunDir()) writeCurrentRun(runDir);
   const evidenceDir = path.join(runDir, scenario.id);
   fs.mkdirSync(evidenceDir, { recursive: true });
+
+  if (fs.existsSync(path.join(evidenceDir, "evidence.json"))) {
+    return text(
+      `ERROR: ${scenario.id} already has evidence in ${runDir}. Browsing it again would overwrite a completed scenario. Move to the next one, or delete that evidence.json first if you really mean to redo it.`,
+      true,
+    );
+  }
+
+  // With one lane this always succeeds and costs a file write. With several it
+  // is the only thing stopping two lanes browsing the same scenario into the
+  // same directory, each overwriting the other's screenshots.
+  const claim = claimScenario(runDir, scenario.id, LANE);
+  if (!claim.ok) {
+    return text(
+      `ERROR: ${scenario.id} is being browsed by ${claim.held.lane} (pid ${claim.held.pid}, started ${claim.held.startedAt}). It is not yours — move to your next scenario.`,
+      true,
+    );
+  }
 
   const statePath = authStatePath(scenario.persona, cfg.url);
   const preAuthed = fs.existsSync(statePath);
@@ -126,7 +160,14 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
     new URL(cfg.url).origin,
     preAuthed ? statePath : undefined,
   );
-  await browser.start();
+  try {
+    await browser.start();
+  } catch (err) {
+    // A browser that never opened holds a claim no one will ever release, and
+    // the scenario would look permanently taken to every other lane.
+    releaseClaim(runDir, scenario.id);
+    throw err;
+  }
 
   session = {
     scenario,
@@ -195,6 +236,7 @@ async function finishScenario(
   const file = path.join(s.evidenceDir, "evidence.json");
   fs.writeFileSync(file, JSON.stringify(evidence, null, 2));
   const { runDir, spec } = s;
+  releaseClaim(runDir, s.scenario.id);
   session = null;
 
   const remaining = spec.scenarios.filter(

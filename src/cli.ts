@@ -16,7 +16,9 @@ import {
   selectScreenshots,
 } from "./evidence.js";
 import { JUDGE_SYSTEM, JudgementSchema, renderRubric } from "./judgement.js";
-import { CURRENT_RUN_FILE, readCurrentRun, resolveRunDir, writeCurrentRun } from "./runstate.js";
+import { CURRENT_RUN_FILE, listClaims, readCurrentRun, resolveRunDir, writeCurrentRun } from "./runstate.js";
+import { judgeLaneBrief, laneBrief, planLanes, renderPlan } from "./lanes.js";
+import { PRESETS, dispatchAll, renderCommands, resolveTemplate } from "./dispatch.js";
 import { renderSurvey, survey, writeSurvey } from "./survey.js";
 import type { AreaScore, RunReport, ScenarioEvidence } from "./types.js";
 
@@ -58,6 +60,22 @@ The agent already in your session does the browsing and the judging:
                                cannot bias the verdicts.
   score [--run <dir>]          Validate judgements/*.json and build the report
       [--areas a,b,c]
+
+Run it in parallel. A sequential browse is ~18 scenarios end to end; lanes cut
+that to the longest single lane, and judging overlaps the tail of the browse:
+  lanes [--lanes N]            Split the areas across N lanes (default 3), write a
+      [--run <dir>]            brief per lane, and print the command to start each.
+      [--dispatch <how>]       Areas that write the same app-wide setting stay in
+      [--json]                 one lane, in order, so the sequencing the specs
+                               already assume survives being parallelised.
+  judge-plan [--run <dir>]     Which areas have complete evidence and are not yet
+      [--dispatch <how>]       judged — one fresh session per area. Safe to run
+      [--json]                 while other areas are still being browsed.
+
+  --dispatch decides who launches the workers. Omit it and nothing is spawned:
+  the commands are printed for you to paste wherever you like. Otherwise pass a
+  preset — print | claude | codex | opencode | tmux | iterm | c11 — or your own
+  command template containing {brief}, {lane}, {run}, {cwd}.
 
 Cheap triage, before you spend a run:
   survey --url <url>           Does each area exist at all? Crawls navigation via
@@ -209,6 +227,161 @@ async function main() {
         `       pnpm run sbek -- judge-brief --area <area>`,
         `  4. pnpm run sbek -- score`,
       ].join("\n"),
+    );
+    return;
+  }
+
+  if (args.command === "lanes") {
+    const config = loadConfig(args);
+    const specs = selectSpecs(loadSpecs(), config.areas, Boolean(config.includeOptional));
+    const runDir = typeof args.flags.run === "string" ? args.flags.run : readCurrentRun() ?? newRunDir();
+    fs.mkdirSync(runDir, { recursive: true });
+    writeCurrentRun(runDir);
+
+    const requested = Number(args.flags.lanes ?? config.lanes ?? 3);
+    if (!Number.isFinite(requested) || requested < 1) {
+      throw new Error(`--lanes must be a positive number (got "${args.flags.lanes}")`);
+    }
+    const plan = planLanes(specs, requested, runDir);
+
+    if (args.flags.json) {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+
+    console.log(renderPlan(plan));
+    if (plan.lanes.length < requested) {
+      console.log(
+        `\nAsked for ${requested} lanes, planned ${plan.lanes.length}: areas that write the same ` +
+          `app-wide setting cannot run concurrently, so extra lanes would sit idle.`,
+      );
+    }
+
+    // Briefs are files, not arguments: they are several paragraphs long, and a
+    // file works the same whether the reader pastes it, cats it, or spawns it.
+    const briefDir = path.join(runDir, "lanes");
+    fs.mkdirSync(briefDir, { recursive: true });
+    const targets = plan.lanes.map((lane) => {
+      const briefFile = path.resolve(briefDir, `${lane.id}.md`);
+      fs.writeFileSync(briefFile, laneBrief(plan, lane) + "\n");
+      return { id: lane.id, briefFile };
+    });
+
+    const template = resolveTemplate(
+      typeof args.flags.dispatch === "string" ? args.flags.dispatch : undefined,
+    );
+    const cmds = renderCommands(targets, template, runDir);
+
+    if (!template) {
+      console.log(`\nLane briefs written to ${briefDir}/`);
+      console.log(`\nStart each lane in its own terminal (any harness — these are plain commands):\n`);
+      targets.forEach((t, i) => {
+        console.log(`  # ${t.id}`);
+        console.log(`  SBEK_RUN_DIR=${runDir} SBEK_LANE=${t.id} \\`);
+        console.log(`    ${cmds[i]}\n`);
+      });
+      console.log(
+        `SBEK_RUN_DIR pins every lane to this one run directory; SBEK_LANE names it when two\n` +
+          `lanes reach for the same scenario. Both matter — a lane without them will start its\n` +
+          `own run and you will end up with the evidence split across directories.\n\n` +
+          `To spawn them for you instead: --dispatch <${Object.keys(PRESETS).join("|")}>, or pass\n` +
+          `your own command template containing {brief}, {lane}, {run}, {cwd}.`,
+      );
+      return;
+    }
+
+    console.log(`\nDispatching ${targets.length} lane(s)...\n`);
+    const results = await dispatchAll(targets, template, runDir);
+    const failed = results.filter((r) => r.code !== 0);
+    console.log(
+      `\nLanes finished. ${results.length - failed.length}/${results.length} exited clean` +
+        (failed.length ? `; check: ${failed.map((f) => f.id).join(", ")}` : "") +
+        `\nNext: pnpm run sbek -- judge-plan --run ${runDir}`,
+    );
+    return;
+  }
+
+  if (args.command === "judge-plan") {
+    const runDir = resolveRunDir(typeof args.flags.run === "string" ? args.flags.run : undefined);
+    const config = loadConfig(args);
+    const specs = selectSpecs(loadSpecs(), config.areas, Boolean(config.includeOptional));
+
+    // An area is judgeable once every one of its scenarios has evidence on
+    // disk. Nothing about judging one area touches another, so they are the
+    // natural parallel unit — and the evidence is frozen, so judging the
+    // finished areas can start while the rest are still being browsed.
+    const rows = specs.map((spec) => {
+      const missing = spec.scenarios
+        .filter((sc) => !fs.existsSync(path.join(runDir, sc.id, "evidence.json")))
+        .map((sc) => sc.id);
+      return {
+        area: spec.area,
+        judged: fs.existsSync(judgementPath(runDir, spec.area)),
+        missing,
+        ready: missing.length === 0,
+      };
+    });
+    const pending = rows.filter((r) => r.ready && !r.judged);
+
+    if (args.flags.json) {
+      console.log(JSON.stringify({ runDir, areas: rows, pending: pending.map((p) => p.area) }, null, 2));
+      return;
+    }
+
+    console.log(`Run directory: ${runDir}\n`);
+    for (const r of rows) {
+      const state = r.judged
+        ? "judged"
+        : r.ready
+          ? "READY TO JUDGE"
+          : `waiting (${r.missing.join(", ")})`;
+      console.log(`  ${r.area.padEnd(22)} ${state}`);
+    }
+    const claims = listClaims(runDir);
+    if (claims.length) {
+      console.log(`\nBrowsing right now: ${claims.map((c) => `${c.scenarioId} (${c.lane})`).join(", ")}`);
+    }
+
+    if (!pending.length) {
+      console.log(
+        `\nNothing to dispatch.` +
+          (rows.every((r) => r.judged) ? ` Every area is judged — run: pnpm run sbek -- score --run ${runDir}` : ``),
+      );
+      return;
+    }
+
+    const briefDir = path.join(runDir, "judges");
+    fs.mkdirSync(briefDir, { recursive: true });
+    const targets = pending.map((p) => {
+      const briefFile = path.resolve(briefDir, `${p.area}.md`);
+      fs.writeFileSync(briefFile, judgeLaneBrief(runDir, p.area) + "\n");
+      return { id: `judge-${p.area}`, briefFile };
+    });
+
+    const template = resolveTemplate(
+      typeof args.flags.dispatch === "string" ? args.flags.dispatch : undefined,
+    );
+    const cmds = renderCommands(targets, template, runDir);
+
+    if (!template) {
+      console.log(`\n${pending.length} area(s) ready to judge. Briefs written to ${briefDir}/`);
+      console.log(`\nRun each in a SEPARATE, FRESH session — one per area:\n`);
+      targets.forEach((t, i) => console.log(`  ${cmds[i]}\n`));
+      console.log(
+        `Judging in the session that did the browsing is the one thing to avoid: you remember\n` +
+          `what you meant to accomplish, and "I tried to submit a talk" becomes "submission works".\n\n` +
+          `To spawn them for you instead: --dispatch <${Object.keys(PRESETS).join("|")}>.`,
+      );
+      return;
+    }
+
+    console.log(`\nDispatching ${targets.length} judge(s)...\n`);
+    const results = await dispatchAll(targets, template, runDir);
+    const failed = results.filter((r) => r.code !== 0);
+    console.log(
+      `\nJudging finished. ${results.length - failed.length}/${results.length} exited clean` +
+        (failed.length ? `; check: ${failed.map((f) => f.id).join(", ")}` : "") +
+        `\nNext: pnpm run sbek -- score --run ${runDir}`,
     );
     return;
   }

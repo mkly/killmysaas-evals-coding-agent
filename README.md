@@ -142,11 +142,78 @@ That creates `runs/<timestamp>/`, remembers it in `.sbek-current-run`, and print
 
 3. **Score:** `pnpm run sbek -- score` validates every judgement against the schema and writes `report.json`, `report.html`, and `manual-checklist.md`. Unjudged areas count as `cannot_judge` rather than disappearing, so coverage stays honest; `finalize` folds in manual verdicts exactly as on the API path.
 
-The workflow ships as two agent skills in `.agents/skills/` — `sbek-browse` (gather evidence) and `sbek-judge` (judge and score) — plus [`AGENTS.md`](AGENTS.md) for agents that read instructions from a file rather than skills. `.claude/skills/` symlinks to `.agents/skills/` so Claude Code finds them without a duplicate copy.
+The workflow ships as three agent skills in `.agents/skills/` — `sbek-browse` (gather evidence), `sbek-judge` (judge and score), and `sbek-parallel` (run both across concurrent workers) — plus [`AGENTS.md`](AGENTS.md) for agents that read instructions from a file rather than skills. `.claude/skills/` symlinks to `.agents/skills/` so Claude Code finds them without a duplicate copy.
 
 The MCP server is `npx --no-install tsx src/mcp.ts` over stdio, run with this repo as the working directory; `.mcp.json` has it in the standard format.
 
 The MCP server enforces the same guardrails as the API path — off-origin navigation is refused, screenshots are captured automatically on every URL change, and a pre-authenticated scenario that hits a login wall twice is halted as `blocked` rather than reporting real features as missing.
+
+## Running it in parallel
+
+A sequential browse is eighteen scenarios end to end, and the wall clock is what
+stops people running the kit twice. `lanes` splits the areas across concurrent
+workers writing into one shared run directory; `judge-plan` fans the judging out
+one worker per area. Evidence layout is unchanged, so `score`, `rescore`,
+`finalize` and the HTML report cannot tell a parallel run from a sequential one.
+
+```bash
+pnpm run sbek -- lanes --lanes 3          # plan; prints a command per lane
+pnpm run sbek -- judge-plan               # once areas have complete evidence
+pnpm run sbek -- score                    # once, at the end
+```
+
+**The unit is the area, not the scenario.** Scenarios inside an area are written
+to follow each other — CFP-S3 verifies the proposals CFP-S2 submitted — so an
+area goes to one lane whole.
+
+**Areas that write the same app-wide setting share a lane.** Scenarios declare
+what they mutate:
+
+```yaml
+- id: CFP-S4
+  mutates_global: [cfp-window]
+```
+
+CFP-S4 pushes the CFP close date into the past to prove the portal blocks late
+submissions; ABS-S1 pushes it back into the future because it needs the portal
+open. Sequentially that is a deliberate ordering the specs assume. Concurrently
+it is a coin flip that scores both areas wrong. `lanes` keeps such areas in one
+lane, in spec order, and tells you it did — which is why asking for six lanes on
+the shipped specs plans five, with a critical path of seven scenarios rather
+than eighteen.
+
+**Who launches the workers is your choice.** By default nothing is spawned: the
+commands are printed for you to paste wherever you like. `--dispatch` takes a
+preset — `claude`, `codex`, `opencode`, `tmux`, `iterm`, `c11` — or your own
+command template containing `{brief}`, `{lane}`, `{run}` and `{cwd}`, so an
+unlisted harness needs no change here.
+
+Two environment variables carry the parallelism, and `--dispatch` sets both:
+`SBEK_RUN_DIR` pins a worker to the shared run directory (without it a lane
+starts its own and the evidence ends up split), and `SBEK_LANE` names the worker
+when two lanes reach for the same scenario. `start_scenario` claims each
+scenario exclusively — a second lane is told who holds it rather than
+overwriting its screenshots — and a claim left behind by a crashed lane is taken
+over automatically.
+
+**Judging parallelises more simply than browsing.** Areas share no state, the
+evidence is frozen once written, and each judge writes one file — so judging
+completed areas while other lanes are still browsing is free wall clock.
+`judge-plan` dispatches only areas that are complete and unjudged, and is safe
+to re-run as lanes report in.
+
+### What it costs
+
+The lanes share one application under test. Edits scoped to their own records
+are fine; `mutates_global` handles the app-wide settings. What remains is that a
+lane's data changes under it while other lanes work — so a lane reports a defect
+only when its own actions produce a wrong result, never because a list grew
+while it was looking away. Judges see one area's evidence and are unaffected.
+
+Never reset or reseed the app mid-run: one click on a submission's reset control
+destroys every lane's evidence at once. The shipped lane brief says so. If a
+submission cannot tolerate concurrent use at all, give each lane its own
+instance and point them at different URLs, or run `--lanes 1`.
 
 ## Useful flags
 
