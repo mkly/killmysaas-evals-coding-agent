@@ -65,10 +65,33 @@ npx --no-install tsx src/cli.ts judge-plan --dispatch claude
 
 An area is judgeable the moment every one of its scenarios has evidence, and
 that evidence never changes afterwards — so judging finished areas while other
-lanes are still browsing is free wall clock. Re-run `judge-plan` as lanes
-report in; it only ever dispatches areas that are complete and not yet judged.
+lanes are still browsing is free wall clock. **Re-run `judge-plan` as often as
+you like**, including on a timer: each area is claimed at the moment it is
+dispatched, so a re-run while a judge is working reports `judge in flight`
+rather than starting a second one.
 
-Each judge gets one area and writes one file. Judges never score.
+That claim is load-bearing. Judging takes five to ten minutes, and
+`judgements/<area>.json` only exists once a judge has *finished* — so anything
+that decides what to dispatch by looking for that file will re-dispatch the same
+area on every poll for the whole time a judge is working. Three judges, one
+path, last writer wins, and nothing says it happened. If you build your own
+loop around `judge-plan`, do not reintroduce that check; let the claim do it.
+
+Judges submit through the CLI rather than writing the file themselves:
+
+```bash
+npx --no-install tsx src/cli.ts judge-submit --area <slug> --run <dir> --file verdicts.json
+```
+
+It validates the schema while the judge can still fix it, and **refuses to
+overwrite a judgement another judge already finished**. A refusal means someone
+beat you to the area — report it and stop; do not `--force` past it.
+
+A judge that dies holds its claim for 40 minutes, then the area is dispatchable
+again. To deliberately re-judge an area that already has a verdict, use
+`judge-plan --rejudge`.
+
+Each judge gets one area and submits one judgement. Judges never score.
 
 ## 4. Score once
 

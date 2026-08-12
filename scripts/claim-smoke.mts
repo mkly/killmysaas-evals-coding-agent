@@ -17,6 +17,12 @@ import {
   listClaims,
   readClaim,
   releaseClaim,
+  claimIsStale,
+  claimJudge,
+  readJudgeClaim,
+  releaseJudgeClaim,
+  recordJudgeDispatch,
+  judgeDispatchCount,
 } from "../src/runstate.js";
 
 const RUN = path.join(os.tmpdir(), "sbek-claim-smoke");
@@ -55,6 +61,53 @@ check("stale claim from a dead lane is taken over", e.ok, e.ok ? `now ${readClai
 fs.writeFileSync(`${RUN}/.claims/AIA-S1.json`, "{ not json");
 const f = claimScenario(RUN, "AIA-S1", "lane-5");
 check("corrupt claim file recovers rather than crashing", f.ok);
+
+
+// --- judge claims -----------------------------------------------------------
+// A judge is dispatched and the dispatcher exits, so pid-liveness would mark
+// every judge claim stale the instant it was taken -- which is exactly the
+// duplicate-dispatch bug. These cover the TTL rule that replaces it.
+
+const JR = path.join(os.tmpdir(), "sbek-judge-claim-smoke");
+fs.rmSync(JR, { recursive: true, force: true });
+fs.mkdirSync(JR, { recursive: true });
+
+const j1 = claimJudge(JR, "call-for-papers", "judge-plan-1");
+check("first judge-plan claims an unjudged area", j1.ok);
+
+const j2 = claimJudge(JR, "call-for-papers", "judge-plan-2");
+check("a second judge-plan is refused while one is in flight", !j2.ok);
+
+check(
+  "an in-flight judge claim does NOT read stale (the pid rule would say it does)",
+  !claimIsStale(readJudgeClaim(JR, "call-for-papers")!),
+);
+
+const j3 = claimJudge(JR, "ai-agenda", "judge-plan-1");
+check("a different area is unaffected", j3.ok);
+
+// A judge that died: claim older than its TTL.
+fs.writeFileSync(
+  path.join(JR, ".claims", "judge-public-widgets.json"),
+  JSON.stringify({
+    scenarioId: "judge-public-widgets",
+    lane: "dead-judge",
+    pid: process.pid, // still alive -- only the TTL may retake this
+    startedAt: new Date(Date.now() - 90 * 60_000).toISOString(),
+    expiry: "ttl",
+    ttlMinutes: 40,
+  }),
+);
+const j4 = claimJudge(JR, "public-widgets", "judge-plan-3");
+check("a judge claim past its TTL is retaken", j4.ok);
+
+releaseJudgeClaim(JR, "call-for-papers");
+const j5 = claimJudge(JR, "call-for-papers", "judge-plan-4");
+check("a released judge claim can be retaken", j5.ok);
+
+recordJudgeDispatch(JR, "content-management", "judge-plan-1");
+recordJudgeDispatch(JR, "content-management", "judge-plan-2");
+check("duplicate dispatches are recorded, not silent", judgeDispatchCount(JR, "content-management") === 2);
 
 console.log(bugs === 0 ? "\nAll claim invariants hold." : `\n${bugs} FAILURE(S)`);
 process.exit(bugs === 0 ? 0 : 1);

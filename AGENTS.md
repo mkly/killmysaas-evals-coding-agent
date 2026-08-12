@@ -211,6 +211,15 @@ scenarios declare the same `mutates_global` resource share a lane in spec order,
 because they write the same app-wide setting: CFP-S4 closes the CFP window and
 ABS-S1 reopens it, so running those two areas concurrently scores both wrong.
 
+`judge-plan` claims each area as it dispatches it, so re-running it while judges
+are working reports `judge in flight` rather than starting a second judge on the
+same area. Judging takes minutes and `judgements/<area>.json` only appears at
+the end, so anything that dispatches on "no judgement file yet" re-dispatches
+every poll — several judges, one output path, last writer wins, silently. If you
+wrap `judge-plan` in a loop of your own, let the claim decide, not the file.
+Judges submit with `judge-submit`, which validates the schema and refuses to
+overwrite an area another judge already finished.
+
 If you are orchestrating, orchestrate only: launch the workers, then `score`
 once every area has a judgement. Judging in a session that browsed is the bias
 the fresh-session rule exists to prevent, and scoring before the last area lands
@@ -227,7 +236,7 @@ bakes `cannot_judge` into the report. Full detail: the `sbek-parallel` skill.
 | `src/browser.ts` | the Playwright layer: snapshots, refs, containment, screenshots |
 | `src/brief.ts`, `src/tools.ts` | prompts and tool definitions shared by both drive paths |
 | `src/evidence.ts`, `src/judgement.ts` | the run-directory contract and judge schema |
-| `src/cli.ts` | `list` / `survey` / `plan` / `lanes` / `judge-plan` / `judge-brief` / `score` / `auth` / `rescore` / `finalize` / `run` |
+| `src/cli.ts` | `list` / `survey` / `plan` / `lanes` / `judge-plan` / `judge-brief` / `judge-submit` / `score` / `auth` / `rescore` / `finalize` / `run` |
 | `src/survey.ts` | Phase 0 presence check: agent-browser crawl, `survey_terms` matching |
 | `src/agent.ts`, `src/judge.ts` | the API path — only these two call Anthropic |
 

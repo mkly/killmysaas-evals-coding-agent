@@ -16,7 +16,19 @@ import {
   selectScreenshots,
 } from "./evidence.js";
 import { JUDGE_SYSTEM, JudgementSchema, renderRubric } from "./judgement.js";
-import { CURRENT_RUN_FILE, listClaims, readCurrentRun, resolveRunDir, writeCurrentRun } from "./runstate.js";
+import {
+  CURRENT_RUN_FILE,
+  claimIsStale,
+  claimJudge,
+  judgeDispatchCount,
+  listClaims,
+  readCurrentRun,
+  readJudgeClaim,
+  recordJudgeDispatch,
+  releaseJudgeClaim,
+  resolveRunDir,
+  writeCurrentRun,
+} from "./runstate.js";
 import { judgeLaneBrief, laneBrief, planLanes, renderPlan } from "./lanes.js";
 import { PRESETS, dispatchAll, renderCommands, resolveTemplate } from "./dispatch.js";
 import { renderSurvey, survey, writeSurvey } from "./survey.js";
@@ -71,8 +83,16 @@ to 7 (roughly 2.6x), and finished areas are judged while other lanes browse:
       [--json]                 lane, in spec order, so the ordering the specs
                                already assume survives being parallelised.
   judge-plan [--run <dir>]     Which areas have complete evidence and are not yet
-      [--dispatch <how>]       judged — one fresh session per area. Safe to re-run
-      [--json]                 while other areas are still being browsed.
+      [--dispatch <how>]       judged — one fresh session per area. Each area is
+      [--rejudge]              claimed as it is dispatched, so re-running this
+      [--json]                 while judges are working cannot start a second
+                               judge on the same area. Safe to re-run as often
+                               as you like. --rejudge re-dispatches areas that
+                               are already judged.
+  judge-submit --area <slug>   How a judge submits its verdicts: validates them
+      [--run <dir>]            against the schema and REFUSES to overwrite an
+      [--file <f>]             area another judge already finished. Reads stdin
+      [--force]                when --file is omitted.
 
   --dispatch decides who launches the workers; no particular terminal,
   multiplexer, or agent CLI is assumed. Omit it and nothing is spawned: the
@@ -313,42 +333,80 @@ async function main() {
     // disk. Nothing about judging one area touches another, so they are the
     // natural parallel unit — and the evidence is frozen, so judging the
     // finished areas can start while the rest are still being browsed.
+    const rejudge = Boolean(args.flags.rejudge);
     const rows = specs.map((spec) => {
       const missing = spec.scenarios
         .filter((sc) => !fs.existsSync(path.join(runDir, sc.id, "evidence.json")))
         .map((sc) => sc.id);
+      const held = readJudgeClaim(runDir, spec.area);
       return {
         area: spec.area,
         judged: fs.existsSync(judgementPath(runDir, spec.area)),
+        // A claim that is present but past its TTL is not in flight — it is a
+        // judge that died. Reporting it as in-flight would wedge the area.
+        inFlight: held && !claimIsStale(held) ? held : null,
         missing,
         ready: missing.length === 0,
       };
     });
-    const pending = rows.filter((r) => r.ready && !r.judged);
+
+    // This is the whole fix. Dispatching on "no judgement file yet" re-dispatches
+    // for the entire time a judge is working, because the file only appears when
+    // it finishes. Claim at dispatch instead, and an area can have exactly one
+    // judge in flight no matter how often this command is run.
+    const candidates = rows.filter((r) => r.ready && (rejudge || !r.judged) && !r.inFlight);
+    const pending: typeof candidates = [];
+    const lost: { area: string; held: string }[] = [];
+    for (const c of candidates) {
+      const claim = claimJudge(runDir, c.area, `judge-plan-${process.pid}`);
+      if (claim.ok) pending.push(c);
+      else lost.push({ area: c.area, held: claim.held.lane });
+    }
 
     if (args.flags.json) {
-      console.log(JSON.stringify({ runDir, areas: rows, pending: pending.map((p) => p.area) }, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            runDir,
+            areas: rows.map((r) => ({ ...r, inFlight: r.inFlight?.lane ?? null })),
+            pending: pending.map((p) => p.area),
+          },
+          null,
+          2,
+        ),
+      );
       return;
     }
 
     console.log(`Run directory: ${runDir}\n`);
     for (const r of rows) {
-      const state = r.judged
-        ? "judged"
-        : r.ready
-          ? "READY TO JUDGE"
-          : `waiting (${r.missing.join(", ")})`;
-      console.log(`  ${r.area.padEnd(22)} ${state}`);
+      const dispatches = judgeDispatchCount(runDir, r.area);
+      const collided = r.judged && dispatches > 1 ? `  (!) ${dispatches} judges dispatched` : "";
+      const state = r.inFlight
+        ? `judge in flight (${r.inFlight.lane}, ${Math.round((Date.now() - Date.parse(r.inFlight.startedAt)) / 60000)}m)`
+        : r.judged
+          ? "judged"
+          : r.ready
+            ? "READY TO JUDGE"
+            : `waiting (${r.missing.join(", ")})`;
+      console.log(`  ${r.area.padEnd(22)} ${state}${collided}`);
     }
-    const claims = listClaims(runDir);
+    const claims = listClaims(runDir).filter((c) => !c.scenarioId.startsWith("judge-"));
     if (claims.length) {
       console.log(`\nBrowsing right now: ${claims.map((c) => `${c.scenarioId} (${c.lane})`).join(", ")}`);
+    }
+    for (const l of lost) {
+      console.log(`\n  ${l.area}: another judge-plan claimed it first (${l.held}) — not dispatching.`);
     }
 
     if (!pending.length) {
       console.log(
         `\nNothing to dispatch.` +
-          (rows.every((r) => r.judged) ? ` Every area is judged — run: pnpm run sbek -- score --run ${runDir}` : ``),
+          (rows.every((r) => r.judged)
+            ? ` Every area is judged — run: pnpm run sbek -- score --run ${runDir}`
+            : rows.some((r) => r.inFlight)
+              ? ` Judges are still working; re-run this when they report in.`
+              : ``),
       );
       return;
     }
@@ -358,6 +416,7 @@ async function main() {
     const targets = pending.map((p) => {
       const briefFile = path.resolve(briefDir, `${p.area}.md`);
       fs.writeFileSync(briefFile, judgeLaneBrief(runDir, p.area) + "\n");
+      recordJudgeDispatch(runDir, p.area, `judge-plan-${process.pid}`);
       return { id: `judge-${p.area}`, briefFile };
     });
 
@@ -380,11 +439,82 @@ async function main() {
 
     console.log(`\nDispatching ${targets.length} judge(s)...\n`);
     const results = await dispatchAll(targets, template, runDir);
+    // Spawning mode knows exactly when each judge ended, so release precisely
+    // rather than waiting out the TTL.
+    for (const p of pending) releaseJudgeClaim(runDir, p.area);
     const failed = results.filter((r) => r.code !== 0);
     console.log(
       `\nJudging finished. ${results.length - failed.length}/${results.length} exited clean` +
         (failed.length ? `; check: ${failed.map((f) => f.id).join(", ")}` : "") +
         `\nNext: pnpm run sbek -- score --run ${runDir}`,
+    );
+    return;
+  }
+
+  if (args.command === "judge-submit") {
+    // The claim stops a second judge being dispatched. This stops a second judge
+    // that exists anyway — launched by hand, or after a TTL expiry that turned
+    // out to be premature — from quietly overwriting a finished verdict.
+    const runDir = resolveRunDir(typeof args.flags.run === "string" ? args.flags.run : undefined);
+    const area = String(args.flags.area ?? "");
+    if (!area) throw new Error("judge-submit requires --area <slug>");
+    const spec = loadSpecs().find((s) => s.area === area);
+    if (!spec) throw new Error(`Unknown area "${area}"`);
+
+    // A refusal here is the system working, not a crash: report it plainly and
+    // exit non-zero. Routing it through the fatal handler would print a stack
+    // trace and advise resuming an API run that was never happening.
+    const refuse = (msg: string) => {
+      console.error(msg);
+      process.exitCode = 1;
+    };
+
+    const out = judgementPath(runDir, area);
+    if (fs.existsSync(out) && !args.flags.force) {
+      const dispatches = judgeDispatchCount(runDir, area);
+      refuse(
+        `Not written: ${out} already exists.\n` +
+          `  Another judge finished ${area} first` +
+          (dispatches > 1 ? ` (${dispatches} judges were dispatched for this area)` : ``) +
+          `.\n  Your verdicts were NOT saved, and the existing judgement is untouched.\n` +
+          `  If you are certain yours should replace it, re-run with --force. The honest\n` +
+          `  alternative is to compare the two by hand and decide which is better evidenced.`,
+      );
+      return;
+    }
+
+    const src = typeof args.flags.file === "string" ? args.flags.file : "-";
+    const raw = src === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(src, "utf8");
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch (err: any) {
+      refuse(`Not written: judgement is not valid JSON — ${err?.message ?? err}`);
+      return;
+    }
+    // Validating here rather than at score time means a malformed judgement is
+    // caught while the judge is still in a position to fix it.
+    const parsed = JudgementSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      refuse(
+        `Not written: judgement does not match the schema.\n${parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`).join("\n")}`,
+      );
+      return;
+    }
+    const known = new Set(spec.rubric.filter((r) => r.testability !== "manual").map((r) => r.id));
+    const unknown = parsed.data.items.filter((i) => !known.has(i.id)).map((i) => i.id);
+    if (unknown.length) {
+      refuse(`Not written: judgement scores rubric items that do not exist in ${area}: ${unknown.join(", ")}`);
+      return;
+    }
+    const missing = [...known].filter((id) => !parsed.data.items.some((i) => i.id === id));
+
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, JSON.stringify(parsed.data, null, 2));
+    releaseJudgeClaim(runDir, area);
+    console.log(
+      `Wrote ${out} (${parsed.data.items.length} item(s), ${parsed.data.defects.length} defect(s)).` +
+        (missing.length ? `\n  Note: no verdict for ${missing.join(", ")} — those score cannot_judge.` : ``),
     );
     return;
   }
@@ -519,6 +649,16 @@ async function main() {
       console.log(
         `  ${spec.area}: ${score.pct ?? "n/a"}% over ${score.coveragePct}% coverage  manual pending: ${score.pendingManual.length}  defects: ${score.defects.length}`,
       );
+      // If more than one judge was ever dispatched for an area, say so here.
+      // A score built on whichever judge happened to finish last is a decision
+      // someone should make deliberately, not discover afterwards.
+      const dispatches = judgeDispatchCount(runDir, spec.area);
+      if (dispatches > 1) {
+        console.log(
+          `    (!) ${dispatches} judges were dispatched for ${spec.area}. The judgement on disk is one of them.\n` +
+            `        Re-judge cleanly: rm ${judgementPath(runDir, spec.area)} && pnpm run sbek -- judge-plan --run ${runDir}`,
+        );
+      }
       areaScores.push(score);
     }
 

@@ -65,6 +65,23 @@ export interface Claim {
   lane: string;
   pid: number;
   startedAt: string;
+  /**
+   * How the claim expires.
+   *
+   * `pid` — the holder is this process, and it stays alive for the whole job.
+   * That is a browsing lane: its MCP server holds the scenario open, so process
+   * liveness is an exact answer to "is this still being worked on".
+   *
+   * `ttl` — the holder dispatched the work to something else and exited. That is
+   * a judge: `judge-plan` spawns a worker and returns immediately, so its own pid
+   * says nothing. Liveness has to be approximated by elapsed time instead.
+   *
+   * Using the pid rule for a dispatched worker is the bug this field exists to
+   * prevent: every claim would read stale the instant it was taken.
+   */
+  expiry?: "pid" | "ttl";
+  /** For `ttl` claims: minutes after which an unfinished claim may be retaken. */
+  ttlMinutes?: number;
 }
 
 const claimsDir = (runDir: string) => path.join(runDir, ".claims");
@@ -79,8 +96,13 @@ export function readClaim(runDir: string, scenarioId: string): Claim | null {
   }
 }
 
-/** True when the claim's owning process is gone — a lane that crashed mid-scenario. */
-export function claimIsStale(claim: Claim): boolean {
+/** True when nothing is working this claim any more — a worker that crashed or gave up. */
+export function claimIsStale(claim: Claim, now = Date.now()): boolean {
+  if (claim.expiry === "ttl") {
+    const started = Date.parse(claim.startedAt);
+    if (!Number.isFinite(started)) return true; // unreadable timestamp: treat as abandoned
+    return now - started > (claim.ttlMinutes ?? DEFAULT_TTL_MINUTES) * 60_000;
+  }
   try {
     process.kill(claim.pid, 0); // signal 0 tests existence without delivering
     return false;
@@ -106,9 +128,18 @@ export function claimScenario(
   runDir: string,
   scenarioId: string,
   lane: string,
+  expiry: Claim["expiry"] = "pid",
+  ttlMinutes = DEFAULT_TTL_MINUTES,
 ): { ok: true; claim: Claim } | { ok: false; held: Claim } {
   fs.mkdirSync(claimsDir(runDir), { recursive: true });
-  const mine: Claim = { scenarioId, lane, pid: process.pid, startedAt: new Date().toISOString() };
+  const mine: Claim = {
+    scenarioId,
+    lane,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    expiry,
+    ...(expiry === "ttl" ? { ttlMinutes } : {}),
+  };
   const file = claimPath(runDir, scenarioId);
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -127,6 +158,71 @@ export function claimScenario(
   // Lost the retry to another lane that took over the same stale claim.
   const held = readClaim(runDir, scenarioId);
   return held ? { ok: false, held } : { ok: true, claim: mine };
+}
+
+// ---------------------------------------------------------------------------
+// Judge claims
+// ---------------------------------------------------------------------------
+//
+// A judge is dispatched, not held: `judge-plan` spawns a worker and exits. So
+// the only thing that ever proved an area was being judged was the appearance
+// of judgements/<area>.json -- which happens when the judge FINISHES, five to
+// ten minutes later. Every poll inside that window sees the area as unjudged
+// and dispatches another judge. They all write the same path, last writer wins,
+// and nothing reports that it happened. Claiming at dispatch closes that
+// window; the TTL is what keeps a dead judge from wedging the area forever.
+
+/** Minutes an unfinished judge claim survives before another may retake it. */
+export const DEFAULT_TTL_MINUTES = 40;
+
+const judgeKey = (area: string) => `judge-${area}`;
+
+export function claimJudge(
+  runDir: string,
+  area: string,
+  owner: string,
+  ttlMinutes = DEFAULT_TTL_MINUTES,
+): { ok: true; claim: Claim } | { ok: false; held: Claim } {
+  return claimScenario(runDir, judgeKey(area), owner, "ttl", ttlMinutes);
+}
+
+export function readJudgeClaim(runDir: string, area: string): Claim | null {
+  return readClaim(runDir, judgeKey(area));
+}
+
+export function releaseJudgeClaim(runDir: string, area: string): void {
+  releaseClaim(runDir, judgeKey(area));
+}
+
+/**
+ * Append-only record of every judge dispatched for an area.
+ *
+ * The claim prevents the collision; this is how a collision that happened
+ * anyway -- a judge launched by hand, a claim retaken after a TTL expiry that
+ * turned out to be premature -- becomes visible instead of silent. `score`
+ * reads it and says so in the report.
+ */
+export function recordJudgeDispatch(runDir: string, area: string, owner: string): void {
+  try {
+    fs.mkdirSync(claimsDir(runDir), { recursive: true });
+    fs.appendFileSync(
+      path.join(claimsDir(runDir), `${judgeKey(area)}.log`),
+      JSON.stringify({ owner, at: new Date().toISOString() }) + "\n",
+    );
+  } catch {
+    /* the audit trail must never be the thing that fails a run */
+  }
+}
+
+export function judgeDispatchCount(runDir: string, area: string): number {
+  try {
+    return fs
+      .readFileSync(path.join(claimsDir(runDir), `${judgeKey(area)}.log`), "utf8")
+      .split("\n")
+      .filter((l) => l.trim()).length;
+  } catch {
+    return 0;
+  }
 }
 
 /** Every live claim in the run, for status reporting. */

@@ -217,10 +217,31 @@ holds it rather than overwriting its screenshots — and a claim left behind by 
 crashed lane is taken over automatically.
 
 **Judging parallelises more simply than browsing.** Areas share no state, the
-evidence is frozen once written, and each judge writes one file — so judging
-completed areas while other lanes are still browsing is free wall clock.
-`judge-plan` dispatches only areas that are complete and unjudged, and is safe
-to re-run as lanes report in.
+evidence is frozen once written, and each judge submits one judgement — so
+judging completed areas while other lanes are still browsing is free wall clock.
+`judge-plan` is safe to re-run as often as you like, including on a timer.
+
+That safety is not free, and it is worth knowing why. Judging takes five to ten
+minutes, and `judgements/<area>.json` appears only when a judge *finishes*. So
+anything that decides what to dispatch by testing for that file re-dispatches
+the same area on every poll for the entire time a judge is working — three
+judges, one output path, last writer wins, and no sign anywhere that it
+happened. `judge-plan` therefore claims an area at the moment it dispatches it,
+and reports `judge in flight` instead of starting a second judge. A judge that
+dies holds its claim for 40 minutes and then the area frees up; `--rejudge`
+re-dispatches an area that already has a verdict.
+
+Judges submit through the CLI rather than writing the file directly:
+
+```bash
+pnpm run sbek -- judge-submit --area <slug> --file verdicts.json
+```
+
+which validates the schema while the judge can still fix it, and **refuses to
+overwrite a judgement another judge already finished** (`--force` overrides,
+deliberately). If more than one judge is ever dispatched for an area, `score`
+says so next to that area's result rather than quietly reporting whichever
+verdict landed last.
 
 ### What it costs
 
