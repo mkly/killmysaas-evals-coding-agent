@@ -88,7 +88,8 @@ to 7 (roughly 2.6x), and finished areas are judged while other lanes browse:
       [--json]                 while judges are working cannot start a second
                                judge on the same area. Safe to re-run as often
                                as you like. --rejudge re-dispatches areas that
-                               are already judged.
+                               are already judged; --release <area> clears a
+                               claim left behind by a judge that was killed.
   judge-submit --area <slug>   How a judge submits its verdicts: validates them
       [--run <dir>]            against the schema and REFUSES to overwrite an
       [--file <f>]             area another judge already finished. Reads stdin
@@ -333,6 +334,27 @@ async function main() {
     // disk. Nothing about judging one area touches another, so they are the
     // natural parallel unit — and the evidence is frozen, so judging the
     // finished areas can start while the rest are still being browsed.
+    // A judge that was killed outright -- window closed, process reaped -- leaves
+    // a claim behind that nothing releases until the TTL expires, and its area
+    // cannot be dispatched in the meantime. Hand-deleting a claim file is not an
+    // operation anyone should have to discover.
+    if (typeof args.flags.release === "string") {
+      const target = args.flags.release;
+      const held = readJudgeClaim(runDir, target);
+      if (!held) {
+        console.log(`No judge claim on ${target} — nothing to release.`);
+        return;
+      }
+      releaseJudgeClaim(runDir, target);
+      console.log(
+        `Released the judge claim on ${target} (held by ${held.lane} since ${held.startedAt}).\n` +
+          `  Re-run judge-plan to dispatch it. If that judge is in fact still working, it will now\n` +
+          `  be able to submit and a second one may be dispatched alongside it — only release a\n` +
+          `  claim whose judge you know is gone.`,
+      );
+      return;
+    }
+
     const rejudge = Boolean(args.flags.rejudge);
     const rows = specs.map((spec) => {
       const missing = spec.scenarios
@@ -383,7 +405,8 @@ async function main() {
       const dispatches = judgeDispatchCount(runDir, r.area);
       const collided = r.judged && dispatches > 1 ? `  (!) ${dispatches} judges dispatched` : "";
       const state = r.inFlight
-        ? `judge in flight (${r.inFlight.lane}, ${Math.round((Date.now() - Date.parse(r.inFlight.startedAt)) / 60000)}m)`
+        ? `judge in flight (${r.inFlight.lane}, ${Math.round((Date.now() - Date.parse(r.inFlight.startedAt)) / 60000)}m)` +
+          `  [gone? --release ${r.area}]`
         : r.judged
           ? "judged"
           : r.ready
