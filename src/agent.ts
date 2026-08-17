@@ -3,7 +3,14 @@ import path from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { authStatePath } from "./auth.js";
 import { log } from "./log.js";
-import type { EvalConfig, Scenario, ScenarioEvidence, ScreenshotRef, TranscriptEntry } from "./types.js";
+import type {
+  EvalConfig,
+  Scenario,
+  ScenarioEvidence,
+  ScreenshotRef,
+  Substitution,
+  TranscriptEntry,
+} from "./types.js";
 import { BrowserSession } from "./browser.js";
 import { FIXTURES_DIR } from "./specs.js";
 import { TOOL_DEFS } from "./tools.js";
@@ -49,6 +56,9 @@ export async function runScenario(opts: {
 
   let outcome: ScenarioEvidence["outcome"] = "agent_error";
   let summary = "Scenario did not finish.";
+  // Stays undefined unless `done` answers the question, so "never asked" and "asked, none" — a
+  // scenario that died on the turn limit versus one that ran the script exactly — stay distinct.
+  let substitutions: Substitution[] | undefined;
   let finalUrl: string | undefined;
   let started = false;
   let lastShotUrl: string | undefined;
@@ -237,6 +247,15 @@ export async function runScenario(opts: {
                 ? (input.outcome as ScenarioEvidence["outcome"])
                 : "completed";
               summary = String(input.summary ?? "");
+              substitutions = Array.isArray(input.substitutions)
+                ? input.substitutions
+                    .map((s: any) => ({
+                      asked: String(s?.asked ?? "").trim(),
+                      used: String(s?.used ?? "").trim(),
+                      why: String(s?.why ?? "").trim(),
+                    }))
+                    .filter((s: Substitution) => s.asked || s.used)
+                : [];
               content = "Scenario ended.";
               finished = true;
               break;
@@ -343,6 +362,7 @@ export async function runScenario(opts: {
     outcome,
     summary,
     observations,
+    substitutions,
     transcript,
     screenshots,
     startedAt,

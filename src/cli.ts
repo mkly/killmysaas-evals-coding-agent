@@ -195,7 +195,10 @@ async function main() {
           ? `  1. start_scenario({ scenario_id: "${next.sc.id}" })  — the sbek MCP server returns the full brief`
           : `  1. (all scenarios have evidence)`,
         `  2. Drive the browser with snapshot/click/fill/... , screenshot every meaningful state,`,
-        `     record observations, and finish with done({ outcome, summary }).`,
+        `     record observations, and finish with done({ outcome, summary, substitutions }).`,
+        `     substitutions is required: every scripted entity you did not actually use (the event,`,
+        `     its dates, its venue, the people), what you used instead, and why. [] if you used the`,
+        `     script as written. A step you never attempted belongs there, not in a passing summary.`,
         `  3. Repeat until every scenario is [done], then judge each area — in a FRESH`,
         `     session or subagent, so browsing context cannot bias the verdicts:`,
         `       pnpm run sbek -- judge-brief --area <area>`,
