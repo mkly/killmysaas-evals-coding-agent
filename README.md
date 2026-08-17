@@ -62,7 +62,7 @@ The [harness path](#running-it-from-inside-claude-code--codex) is below the API 
 
 ```bash
 pnpm install                       # also downloads Playwright Chromium
-cp evalconfig.example.json evalconfig.json   # edit: set the submission URL + any seeded credentials
+install -m 600 evalconfig.example.json evalconfig.json   # edit: set the URL + any seeded credentials
 
 pnpm run list                      # see areas / scenarios / rubric coverage
 pnpm run smoke                     # offline Playwright check, no API key needed
@@ -80,6 +80,7 @@ Outputs land in `runs/<timestamp>/`:
 
 - `report.html` — human-readable scored report with embedded screenshot evidence
 - `report.json` — machine-readable results
+- `manifest.json` — pinned evaluator revision/tree fingerprint used for deterministic rescore/finalize
 - `manual-checklist.md` + `manual-results.json` — items needing human verification
 - `<scenario-id>/` — per-scenario evidence bundles (screenshots + transcript)
 
@@ -108,15 +109,15 @@ Plus-addressing gives each persona a distinct account on a single inbox, so a su
 
 ### Manual verification (async)
 
-Some rubric items can't be auto-verified (acceptance emails actually arriving, calendar exports opening in a calendar app, second-account visibility). The run emits `manual-checklist.md` with step-by-step instructions. Fill in `manual-results.json` (verdicts: `pass | partial | fail | not_found`), then:
+Some rubric items can't be auto-verified (acceptance emails actually arriving, calendar exports opening in a calendar app, second-account visibility). The run emits `manual-checklist.md` with step-by-step instructions. Fill in `manual-results.json` (verdicts: `pass | partial | fail | not_found`) and list supporting files under `evidence_refs` as paths relative to the run directory, then:
 
 ```bash
 pnpm run finalize -- --run runs/<timestamp>
 ```
 
-This rescores the report with your manual verdicts included. Items the agent was *blocked* from reaching (`cannot_judge`) also route to this queue, so a submission is never penalized for harness failures.
+Each manual verdict replaces the whole rubric criterion; it is not additive to an automatic partial verdict. Finalization rejects missing, escaping, or out-of-run evidence paths. Items the agent was *blocked* from reaching (`cannot_judge`) also route to this queue, so a submission is never penalized for harness failures.
 
-`pnpm run sbek -- rescore --run <dir>` rebuilds `report.html`/`report.json` from a run's stored evidence and judgements with **no API calls** — useful after changing scoring logic, or to recover a report. Re-run `finalize` afterwards to re-apply manual verdicts.
+`pnpm run sbek -- rescore --run <dir>` rebuilds `report.html`/`report.json` from the run's stored evidence and judgement files with **no API calls**. It is deterministic only while the current evaluator tree matches the fingerprint pinned in `manifest.json`; source/spec changes write `evaluator-drift.json` and stop instead of silently changing the score. Use the persisted judgement file for operator corrections to already-finalized criteria, then re-run `finalize` to apply pending manual verdicts.
 
 ## Running it from inside Claude Code / Codex
 
@@ -124,7 +125,7 @@ No API key, no `sbek run`, no subprocesses. The agent in your session drives the
 
 ```bash
 pnpm install
-cp evalconfig.example.json evalconfig.json   # set the submission URL
+install -m 600 evalconfig.example.json evalconfig.json   # set the submission URL
 pnpm run sbek -- auth --persona organizer    # optional but recommended, per persona
 ```
 
@@ -209,7 +210,7 @@ This is also the cheap way to raise coverage after the fact: re-run with `--max-
 - **Coverage** is reported alongside every score (area-weighted the same way): the share of total rubric weight that actually reached a verdict. Below **60% coverage the headline score is withheld entirely** and the report says "insufficient coverage" instead — a percentage computed over a fraction of the rubric is not comparable between submissions and reads far better than the evidence supports. Raise coverage by working the manual checklist, pre-authenticating personas, or re-running with more turns.
 - The judge must cite evidence (screenshot paths, observations, transcript turns) for every verdict, and independently reports **defects** it noticed even where no rubric item covers them.
 
-Edit specs freely — add an item, change a weight, retag a type — then run `pnpm run eval -- --url x --dry-run` to validate, or `pnpm run sbek -- rescore --run <dir>` to rescore an existing run's stored evidence against the new rubric with no API calls.
+Edit specs freely — add an item, change a weight, retag a type — then run `pnpm run sbek -- run --url x --dry-run` to validate and start a new pinned run for the changed evaluator. Existing runs must be rescored from their pinned evaluator tree; `rescore` refuses source/spec drift rather than silently applying a new rubric.
 
 ### Calibration notes
 

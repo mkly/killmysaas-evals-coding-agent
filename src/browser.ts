@@ -8,6 +8,7 @@ import {
   type Locator,
   type Page,
 } from "playwright";
+import { ensureOwnerOnlyDir, replaceOwnerOnlyFile } from "./artifacts.js";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -163,7 +164,8 @@ export class BrowserSession {
         }
       });
 
-      fs.mkdirSync(path.join(this.evidenceDir, "screenshots"), { recursive: true });
+      ensureOwnerOnlyDir(this.evidenceDir);
+      ensureOwnerOnlyDir(path.join(this.evidenceDir, "screenshots"));
     } catch (err) {
       await this.stop();
       throw err;
@@ -240,8 +242,10 @@ export class BrowserSession {
 
   /** Persist cookies/localStorage so a persona's login survives into later scenarios. */
   async saveStorageState(filePath: string): Promise<void> {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    await this.context.storageState({ path: filePath });
+    ensureOwnerOnlyDir(path.dirname(filePath));
+    await replaceOwnerOnlyFile(filePath, async (temporaryPath) => {
+      await this.context.storageState({ path: temporaryPath });
+    });
   }
 
   async stop(): Promise<void> {
@@ -1617,7 +1621,11 @@ export class BrowserSession {
         );
       }
     }
-    const buf = await this.page.screenshot(options);
+    let buf: Buffer | undefined;
+    await replaceOwnerOnlyFile(abs, async (temporaryPath) => {
+      buf = await this.page.screenshot({ ...options, path: temporaryPath });
+    });
+    if (!buf) throw new Error(`Screenshot capture produced no bytes: ${relPath}`);
     return { relPath, base64: buf.toString("base64") };
   }
 }

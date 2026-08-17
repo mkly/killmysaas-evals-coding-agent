@@ -23,7 +23,7 @@ Run these yourself; ask the user only for what you cannot determine. Check
 
 ```bash
 pnpm install                                  # also downloads Playwright Chromium
-cp evalconfig.example.json evalconfig.json    # set "url" to the submission
+install -m 600 evalconfig.example.json evalconfig.json    # set "url" to the submission
 ```
 
 `evalconfig.example.json` documents `credentials`, `personaEmails`, and
@@ -158,6 +158,14 @@ a rubric is not comparable between submissions.
 Manual items (emails actually arriving, calendar exports, second-account
 visibility) go to `manual-checklist.md`; a human fills `manual-results.json`,
 then `pnpm run sbek -- finalize --run runs/<stamp>` folds them in.
+Each manual verdict replaces the whole criterion, and supporting files belong in
+`evidence_refs` as run-relative paths. Missing, escaping, or out-of-run paths are
+rejected.
+
+`manifest.json` pins the evaluator revision/tree used by the run. `rescore` and
+`finalize` refuse evaluator drift and write `evaluator-drift.json`; make
+operator corrections in the persisted area judgement file rather than editing a
+computed score into `report.json`.
 
 ## Repo orientation
 

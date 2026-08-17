@@ -1,11 +1,31 @@
-const http = require('http');
-const fs = require('fs');
+import fs from 'node:fs';
+import http from 'node:http';
 
-const LOG_FILE = '/tmp/sbek-magic-links.json';
+const LOG_FILE = process.env.SBEK_WEBHOOK_LOG_FILE || '/tmp/sbek-magic-links.json';
+
+function writePrivate(file, data) {
+  const fd = fs.openSync(
+    file,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0),
+    0o600,
+  );
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 // Initialize empty array if file doesn't exist
 if (!fs.existsSync(LOG_FILE)) {
-  fs.writeFileSync(LOG_FILE, JSON.stringify([]));
+  writePrivate(LOG_FILE, JSON.stringify([]));
+} else {
+  if (fs.lstatSync(LOG_FILE).isSymbolicLink()) {
+    throw new Error(`Refusing webhook log symlink: ${LOG_FILE}`);
+  }
+  fs.chmodSync(LOG_FILE, 0o600);
 }
 
 const server = http.createServer((req, res) => {
@@ -27,7 +47,7 @@ const server = http.createServer((req, res) => {
           body: data,
           timestamp: new Date().toISOString()
         });
-        fs.writeFileSync(LOG_FILE, JSON.stringify(logs, null, 2));
+        writePrivate(LOG_FILE, JSON.stringify(logs, null, 2));
         console.log('[Webhook Listener] Saved link for:', data.to, '->', link);
       } catch (e) {
         console.error('[Webhook Listener] Error parsing request:', e);

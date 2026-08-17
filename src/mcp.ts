@@ -24,11 +24,20 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { BrowserSession } from "./browser.js";
+import { ensureOwnerOnlyDir, prepareRunDir, writeOwnerOnlyFile } from "./artifacts.js";
 import { authStatePath } from "./auth.js";
 import { loadConfig, newRunDir } from "./config.js";
 import { loadFixtures, loadSpecs, FIXTURES_DIR } from "./specs.js";
 import { browseGuidance, scenarioBrief } from "./brief.js";
 import { TOOL_DEFS } from "./tools.js";
+import { assertPinnedEvaluatorTree, pinEvaluatorTree } from "./evaluator.js";
+import {
+  redactKnownValues,
+  redactScenarioEvidenceWithValues,
+  redactToolCallDetail,
+  redactedFillResult,
+  sensitiveConfigValues,
+} from "./redaction.js";
 import { CURRENT_RUN_FILE, readCurrentRun, writeCurrentRun } from "./runstate.js";
 import type { EvalConfig, Scenario, ScreenshotRef, Spec, TranscriptEntry } from "./types.js";
 
@@ -47,6 +56,7 @@ interface Session {
   transcript: TranscriptEntry[];
   screenshots: ScreenshotRef[];
   observations: string[];
+  sensitiveValues: Set<string>;
   startedAt: string;
   turn: number;
   lastShotUrl?: string;
@@ -114,9 +124,15 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
 
   const cfg = config();
   const runDir = String(input.run_dir ?? "") || readCurrentRun() || newRunDir();
+  prepareRunDir(runDir);
+  if (fs.existsSync(path.join(runDir, "manifest.json"))) {
+    assertPinnedEvaluatorTree(runDir, "resume");
+  } else {
+    pinEvaluatorTree(runDir);
+  }
   writeCurrentRun(runDir);
   const evidenceDir = path.join(runDir, scenario.id);
-  fs.mkdirSync(evidenceDir, { recursive: true });
+  ensureOwnerOnlyDir(evidenceDir);
 
   const statePath = authStatePath(scenario.persona, cfg.url);
   const preAuthed = fs.existsSync(statePath);
@@ -138,6 +154,7 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
     transcript: [],
     screenshots: [],
     observations: [],
+    sensitiveValues: new Set(sensitiveConfigValues(cfg)),
     startedAt: new Date().toISOString(),
     turn: 0,
     loggedOutStreak: 0,
@@ -179,7 +196,7 @@ async function finishScenario(
   }
   await s.browser.stop();
 
-  const evidence = {
+  const evidence = redactScenarioEvidenceWithValues({
     scenarioId: s.scenario.id,
     scenarioName: s.scenario.name,
     outcome,
@@ -191,9 +208,9 @@ async function finishScenario(
     finishedAt: new Date().toISOString(),
     finalUrl,
     turns: s.turn,
-  };
+  }, s.sensitiveValues);
   const file = path.join(s.evidenceDir, "evidence.json");
-  fs.writeFileSync(file, JSON.stringify(evidence, null, 2));
+  writeOwnerOnlyFile(file, JSON.stringify(evidence, null, 2));
   const { runDir, spec } = s;
   session = null;
 
@@ -220,11 +237,17 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
   const s = session;
   const cfg = config();
   s.turn += 1;
+  if (name === "fill" && typeof input.text === "string" && input.text.length > 0) {
+    s.sensitiveValues.add(input.text);
+  }
   s.transcript.push({
     turn: s.turn,
     kind: "tool_call",
     tool: name,
-    detail: clip(JSON.stringify(input), 400),
+    detail: clip(
+      redactKnownValues(redactToolCallDetail(name, input), s.sensitiveValues),
+      400,
+    ),
   });
 
   let result: CallToolResult;
@@ -288,11 +311,11 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
         detail = await s.browser.wait(Number(input.ms) || 1000);
         break;
       case "observe":
-        s.observations.push(String(input.note));
+        s.observations.push(redactKnownValues(String(input.note), s.sensitiveValues));
         detail = "Observation recorded.";
         break;
       case "screenshot": {
-        const label = String(input.label ?? "shot");
+        const label = redactKnownValues(String(input.label ?? "shot"), s.sensitiveValues);
         const shot = await s.browser.screenshot(label, Boolean(input.full_page));
         s.screenshots.push({ path: shot.relPath, label, turn: s.turn });
         s.transcript.push({
@@ -313,7 +336,10 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
         const outcome = (allowed as readonly string[]).includes(String(input.outcome))
           ? (String(input.outcome) as (typeof allowed)[number])
           : "completed";
-        const msg = await finishScenario(outcome, String(input.summary ?? ""));
+        const msg = await finishScenario(
+          outcome,
+          redactKnownValues(String(input.summary ?? ""), s.sensitiveValues),
+        );
         return text(msg);
       }
       default:
@@ -329,7 +355,10 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
     turn: s.turn,
     kind: "tool_result",
     tool: name,
-    detail: clip(detail, 500),
+    detail:
+      name === "fill"
+        ? redactedFillResult()
+        : clip(redactKnownValues(detail, s.sensitiveValues), 500),
   });
 
   // Session-health guard. A pre-authenticated run that lands on a login wall
@@ -341,10 +370,13 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
     const wall = /[?&/](login|signin|sign-in)\b/i.test(url) || /reason=sessionExpired/i.test(url);
     s.loggedOutStreak = wall ? s.loggedOutStreak + 1 : 0;
     if (s.loggedOutStreak >= 2) {
-      s.observations.push(`SESSION LOST: redirected to ${url.slice(0, 160)} while pre-authenticated.`);
+      const safeUrl = redactKnownValues(url, s.sensitiveValues);
+      s.observations.push(
+        `SESSION LOST: redirected to ${safeUrl.slice(0, 160)} while pre-authenticated.`,
+      );
       const msg = await finishScenario(
         "blocked",
-        `Session lost mid-scenario: this run started pre-authenticated but the app redirected to a login wall (${url.slice(0, 140)}) and stayed there. ` +
+        `Session lost mid-scenario: this run started pre-authenticated but the app redirected to a login wall (${safeUrl.slice(0, 140)}) and stayed there. ` +
           `Everything after this point would be observed while logged out, so the scenario was stopped rather than reporting features as missing. ` +
           `Re-capture the persona's session (sbek auth) and re-run this scenario.`,
       );
@@ -366,9 +398,12 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
       const isErrorPage = /404|not found|could not be found/i.test(title);
       if (url && url !== s.lastShotUrl && !isErrorPage) {
         s.lastShotUrl = url;
-        const slug = url.replace(/^https?:\/\/[^/]+/, "").replace(/[^a-z0-9]+/gi, "-") || "root";
+        const safeUrl = redactKnownValues(url, s.sensitiveValues);
+        const slug =
+          safeUrl.replace(/^https?:\/\/[^/]+/, "").replace(/[^a-z0-9]+/gi, "-") ||
+          "root";
         const shot = await s.browser.screenshot(`auto${slug}`.slice(0, 55), false);
-        s.screenshots.push({ path: shot.relPath, label: `auto: ${url}`, turn: s.turn });
+        s.screenshots.push({ path: shot.relPath, label: `auto: ${safeUrl}`, turn: s.turn });
       }
     } catch {
       /* evidence capture is best-effort */

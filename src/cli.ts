@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
+import { ensureOwnerOnlyDir, prepareRunDir, writeOwnerOnlyFile } from "./artifacts.js";
 import { loadConfig, newRunDir, parseArgs, KIT_VERSION, MIN_COVERAGE_PCT } from "./config.js";
 import { loadFixtures, loadSpecs, selectSpecs } from "./specs.js";
 import { captureAuth, hasAuthState } from "./auth.js";
@@ -14,8 +15,15 @@ import {
   loadAreaEvidence,
   renderEvidence,
   selectScreenshots,
+  writeAreaJudgement,
 } from "./evidence.js";
 import { JUDGE_SYSTEM, JudgementSchema, renderRubric } from "./judgement.js";
+import { assertPinnedEvaluatorTree, pinEvaluatorTree } from "./evaluator.js";
+import {
+  redactAreaScore,
+  redactScenarioEvidenceWithValues,
+  sensitiveConfigValues,
+} from "./redaction.js";
 import { CURRENT_RUN_FILE, resolveRunDir, writeCurrentRun } from "./runstate.js";
 import type { AreaScore, RunReport, ScenarioEvidence } from "./types.js";
 
@@ -102,26 +110,51 @@ async function main() {
   if (args.command === "rescore") {
     const runDir = String(args.flags.run ?? "");
     if (!runDir) throw new Error("rescore requires --run <dir>");
+    const evaluator = assertPinnedEvaluatorTree(runDir, "rescore");
     const specs = loadSpecs();
     const prior: RunReport = JSON.parse(fs.readFileSync(path.join(runDir, "report.json"), "utf8"));
+    const config = loadConfig({
+      command: "rescore",
+      flags: { ...args.flags, url: prior.targetUrl },
+    });
+    const sensitiveValues = sensitiveConfigValues(config);
     const areas = prior.areas.map((a) => {
       const spec = specs.find((s) => s.area === a.area);
       if (!spec) throw new Error(`No spec for area "${a.area}" — was it renamed or removed?`);
-      // Judged verdicts and evidence are both persisted in the report, so the
-      // whole report can be rebuilt with current scoring logic, offline.
+      const file = judgementPath(runDir, a.area);
+      let judgement = {
+        area: a.area,
+        items: a.items,
+        defects: a.defects,
+        area_notes: a.notes,
+      };
+      if (fs.existsSync(file)) {
+        const parsed = JudgementSchema.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
+        if (!parsed.success) {
+          throw new Error(
+            `${file} does not match the judgement schema:\n${parsed.error.issues
+              .map((issue) => `  ${issue.path.join(".")}: ${issue.message}`)
+              .join("\n")}`,
+          );
+        }
+        judgement = { area: a.area, ...parsed.data };
+      }
       return scoreArea(
         spec,
-        { area: a.area, items: a.items, defects: a.defects, area_notes: a.notes },
-        a.scenarios,
+        judgement,
+        loadAreaEvidence(runDir, spec, sensitiveValues, a.scenarios),
+        sensitiveValues,
       );
     });
     const rebuilt = buildReport({
       targetUrl: prior.targetUrl,
       startedAt: prior.startedAt,
+      finishedAt: prior.finishedAt,
       models: prior.models,
       areas,
+      evaluator,
     });
-    fs.writeFileSync(path.join(runDir, "report.json"), JSON.stringify(rebuilt, null, 2));
+    writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(rebuilt, null, 2));
     writeHtmlReport(runDir, rebuilt);
     writeManualChecklist(runDir, specs, rebuilt);
     console.log(
@@ -137,7 +170,12 @@ async function main() {
     const runDir = String(args.flags.run ?? "");
     if (!runDir) throw new Error("finalize requires --run <dir>");
     const specs = loadSpecs();
-    const report = finalizeReport(runDir, specs);
+    const prior: RunReport = JSON.parse(fs.readFileSync(path.join(runDir, "report.json"), "utf8"));
+    const config = loadConfig({
+      command: "finalize",
+      flags: { ...args.flags, url: prior.targetUrl },
+    });
+    const report = finalizeReport(runDir, specs, sensitiveConfigValues(config));
     console.log(`Finalized. Overall: ${report.overallPct ?? "n/a"}%  (${report.manualPending} manual item(s) still pending)`);
     return;
   }
@@ -150,7 +188,12 @@ async function main() {
     const config = loadConfig(args);
     const specs = selectSpecs(loadSpecs(), config.areas, Boolean(config.includeOptional));
     const runDir = typeof args.flags.run === "string" ? args.flags.run : newRunDir();
-    fs.mkdirSync(runDir, { recursive: true });
+    prepareRunDir(runDir);
+    if (fs.existsSync(path.join(runDir, "manifest.json"))) {
+      assertPinnedEvaluatorTree(runDir, "resume");
+    } else {
+      pinEvaluatorTree(runDir);
+    }
     writeCurrentRun(runDir);
 
     const wanted = config.scenarios?.length ? new Set(config.scenarios) : null;
@@ -207,6 +250,8 @@ async function main() {
 
   if (args.command === "judge-brief") {
     const runDir = resolveRunDir(typeof args.flags.run === "string" ? args.flags.run : undefined);
+    const config = loadConfig(args);
+    const sensitiveValues = sensitiveConfigValues(config);
     const areaSlug = String(args.flags.area ?? "");
     const specs = loadSpecs();
     if (!areaSlug) {
@@ -219,12 +264,12 @@ async function main() {
     const spec = specs.find((s) => s.area === areaSlug);
     if (!spec) throw new Error(`Unknown area "${areaSlug}"`);
 
-    const evidence = loadAreaEvidence(runDir, spec);
+    const evidence = loadAreaEvidence(runDir, spec, sensitiveValues);
     const shots = selectScreenshots(evidence, runDir);
     const attached = new Set(shots.map((s) => s.label));
     const autoItems = spec.rubric.filter((r) => r.testability !== "manual");
     const out = judgementPath(runDir, spec.area);
-    fs.mkdirSync(path.dirname(out), { recursive: true }); // so a plain redirect works
+    ensureOwnerOnlyDir(path.dirname(out)); // so a plain redirect stays inside a private directory
 
     console.log(
       [
@@ -261,12 +306,14 @@ async function main() {
 
   if (args.command === "score") {
     const runDir = resolveRunDir(typeof args.flags.run === "string" ? args.flags.run : undefined);
+    const evaluator = assertPinnedEvaluatorTree(runDir, "score");
     const config = loadConfig(args);
+    const sensitiveValues = sensitiveConfigValues(config);
     const specs = selectSpecs(loadSpecs(), config.areas, Boolean(config.includeOptional));
     const areaScores: AreaScore[] = [];
 
     for (const spec of specs) {
-      const evidence = loadAreaEvidence(runDir, spec);
+      const evidence = loadAreaEvidence(runDir, spec, sensitiveValues);
       const file = judgementPath(runDir, spec.area);
       const autoItems = spec.rubric.filter((r) => r.testability !== "manual");
 
@@ -290,6 +337,7 @@ async function main() {
               area_notes: "Not judged yet.",
             },
             evidence,
+            sensitiveValues,
           ),
         );
         continue;
@@ -314,7 +362,12 @@ async function main() {
           `  ${spec.area}: judgement omits ${missing.map((m) => m.id).join(", ")} — those count as cannot_judge`,
         );
       }
-      const score = scoreArea(spec, { area: spec.area, ...parsed.data }, evidence);
+      const score = scoreArea(
+        spec,
+        { area: spec.area, ...parsed.data },
+        evidence,
+        sensitiveValues,
+      );
       console.log(
         `  ${spec.area}: ${score.pct ?? "n/a"}% over ${score.coveragePct}% coverage  manual pending: ${score.pendingManual.length}  defects: ${score.defects.length}`,
       );
@@ -324,12 +377,14 @@ async function main() {
     const report = buildReport({
       targetUrl: config.url,
       startedAt: areaScores.length
-        ? (loadAreaEvidence(runDir, specs[0])[0]?.startedAt ?? new Date().toISOString())
+        ? (loadAreaEvidence(runDir, specs[0], sensitiveValues)[0]?.startedAt ??
+          new Date().toISOString())
         : new Date().toISOString(),
       models: { agent: "harness (in-session agent)", judge: "harness (in-session judge)" },
       areas: areaScores,
+      evaluator,
     });
-    fs.writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
     writeHtmlReport(runDir, report);
     writeManualChecklist(runDir, specs, report);
 
@@ -355,6 +410,7 @@ async function main() {
   }
 
   const config = loadConfig(args);
+  const sensitiveValues = sensitiveConfigValues(config);
   const specs = selectSpecs(loadSpecs(), config.areas, Boolean(config.includeOptional));
   const fixtures = loadFixtures(config);
 
@@ -377,6 +433,10 @@ async function main() {
   const resumeDir = typeof args.flags.resume === "string" ? args.flags.resume : undefined;
   if (resumeDir && !fs.existsSync(resumeDir)) throw new Error(`No such run dir: ${resumeDir}`);
   const runDir = resumeDir ?? newRunDir();
+  prepareRunDir(runDir);
+  const evaluator = resumeDir
+    ? assertPinnedEvaluatorTree(runDir, "resume")
+    : pinEvaluatorTree(runDir);
   const logFile = initLog(runDir);
 
   const priorAreas = new Map<string, AreaScore>();
@@ -385,7 +445,9 @@ async function main() {
     const priorPath = path.join(runDir, "report.json");
     if (fs.existsSync(priorPath)) {
       const prior: RunReport = JSON.parse(fs.readFileSync(priorPath, "utf8"));
-      for (const a of prior.areas) priorAreas.set(a.area, a);
+      for (const a of prior.areas) {
+        priorAreas.set(a.area, redactAreaScore(a, sensitiveValues));
+      }
       startedAt = prior.startedAt;
     }
     log(`Resuming ${runDir} — ${priorAreas.size} area(s) already scored`);
@@ -413,8 +475,9 @@ async function main() {
       startedAt,
       models: { agent: config.agentModel!, judge: config.judgeModel! },
       areas: areaScores,
+      evaluator,
     });
-    fs.writeFileSync(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
+    writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
     writeHtmlReport(runDir, report);
     writeManualChecklist(runDir, specs, report);
     return report;
@@ -439,7 +502,6 @@ async function main() {
     }
 
     const evidence: ScenarioEvidence[] = [];
-    let reusedAll = true;
 
     for (const scenario of spec.scenarios) {
       if (config.scenarios?.length && !config.scenarios.includes(scenario.id)) {
@@ -480,15 +542,17 @@ async function main() {
       const evidenceDir = path.join(runDir, scenario.id);
       const evidenceFile = path.join(evidenceDir, "evidence.json");
       if (fs.existsSync(evidenceFile)) {
-        const prev: ScenarioEvidence = JSON.parse(fs.readFileSync(evidenceFile, "utf8"));
+        const prev = redactScenarioEvidenceWithValues(
+          JSON.parse(fs.readFileSync(evidenceFile, "utf8")) as ScenarioEvidence,
+          sensitiveValues,
+        );
         log(`  = ${scenario.id}: reusing evidence (${prev.outcome}, ${prev.screenshots.length} screenshots)`);
         evidence.push(prev);
         continue;
       }
 
-      reusedAll = false;
       log(`  > ${scenario.id}: ${scenario.name} [${scenario.persona}]`);
-      fs.mkdirSync(evidenceDir, { recursive: true });
+      ensureOwnerOnlyDir(evidenceDir);
       const result = await runScenario({
         client,
         config,
@@ -499,13 +563,20 @@ async function main() {
       });
       log(`    outcome: ${result.outcome} (${result.turns} turns, ${result.screenshots.length} screenshots)`);
       evidence.push(result);
-      fs.writeFileSync(path.join(evidenceDir, "evidence.json"), JSON.stringify(result, null, 2));
+      writeOwnerOnlyFile(
+        path.join(evidenceDir, "evidence.json"),
+        JSON.stringify(result, null, 2),
+      );
     }
 
     log(`  judging ${spec.rubric.filter((r) => r.testability !== "manual").length} rubric item(s)...`);
     try {
-      const judgement = await judgeArea({ client, config, spec, evidence, runDir });
-      const score = scoreArea(spec, judgement, evidence);
+      const judgement = writeAreaJudgement(
+        runDir,
+        await judgeArea({ client, config, spec, evidence, runDir }),
+        sensitiveValues,
+      );
+      const score = scoreArea(spec, judgement, evidence, sensitiveValues);
       log(
         `  score: ${score.pct ?? "n/a"}% over ${score.coveragePct}% coverage (${score.judgeable}/${score.totalWeight} weight judged)  manual pending: ${score.pendingManual.length}  defects: ${score.defects.length}`,
       );
@@ -528,7 +599,14 @@ async function main() {
         defects: [],
         area_notes: "Judge call failed — all items routed to the manual queue.",
       };
-      areaScores.push(scoreArea(spec, judgement, evidence));
+      const persistedJudgement = writeAreaJudgement(
+        runDir,
+        judgement,
+        sensitiveValues,
+      );
+      areaScores.push(
+        scoreArea(spec, persistedJudgement, evidence, sensitiveValues),
+      );
     }
     writeArtifacts();
   }

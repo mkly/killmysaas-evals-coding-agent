@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
+import { ensureOwnerOnlyDir, writeOwnerOnlyFile } from "../src/artifacts.js";
 import { runScenario } from "../src/agent.js";
 import { initLog, log, closeLog } from "../src/log.js";
 import { newRunDir } from "../src/config.js";
@@ -114,7 +115,7 @@ log(`SessionBoard setup run: ${runDir}`);
 log(`Target: ${config.url}`);
 
 const evidenceDir = path.join(runDir, scenario.id);
-fs.mkdirSync(evidenceDir, { recursive: true });
+ensureOwnerOnlyDir(evidenceDir);
 
 const client = new Anthropic();
 const result = await runScenario({
@@ -126,7 +127,7 @@ const result = await runScenario({
   evidenceDir,
 });
 
-fs.writeFileSync(path.join(evidenceDir, "evidence.json"), JSON.stringify(result, null, 2));
+writeOwnerOnlyFile(path.join(evidenceDir, "evidence.json"), JSON.stringify(result, null, 2));
 log(`\noutcome: ${result.outcome} (${result.turns} turns, ${result.screenshots.length} screenshots)`);
 log(`summary: ${result.summary}`);
 if (result.observations.length) {

@@ -18,6 +18,15 @@ overview: >
   persona is its STARTING identity — scenarios may sign out and switch identities
   mid-run; the harness supplies all fixture credentials to every scenario.
 personas: [organizer, speaker, reviewer]
+supplemental_manual_checks:
+  - id: ABS-CROSS-REVIEWER-ISOLATION
+    title: Cross-reviewer score and comment isolation
+    instructions: >
+      Invite a second reviewer you control to the same round, assign them "Taming
+      40-Minute CI", log in as them in a separate browser context, and confirm they
+      cannot see Sam Whitfield's scores or comments before submitting their own.
+      Record this separately from ABS-07 because it does not test author anonymization
+      and does not replace the ABS-07 verdict.
 scenarios:
   - id: ABS-S1
     name: Speaker seeds submissions with a co-author
@@ -258,7 +267,7 @@ rubric:
     scenarios: [ABS-S2, ABS-S3]
     pass_criteria: "A per-round anonymization/blind setting exists (ABS-S2 step 4) and the blinded reviewer view of 'Taming 40-Minute CI' contains none of 'Priya Raman', 'Marcus Okafor', or 'Latticework Systems', while the organizer view (ABS-S3 step 10) shows them; author names leaking anywhere in the reviewer view fails."
     evidence: "Contrasting screenshots: blinded reviewer view vs organizer view of the same submission; agent's explicit observation from scanning for the three identity strings."
-    manual_instructions: "Cross-reviewer isolation needs a second simultaneous account: invite a second reviewer you control to the same round, assign them 'Taming 40-Minute CI', log in as them in a separate browser, and confirm they cannot see Sam Whitfield's scores or comments before submitting their own."
+    manual_instructions: "Open the same 'Taming 40-Minute CI' submission in two isolated browser contexts: one signed in as the blinded reviewer Sam Whitfield and one signed in as organizer Jordan Alvarez. Confirm the reviewer view contains none of Priya Raman, Marcus Okafor, or Latticework Systems while the organizer view shows the author, co-speaker, and company identities. Save both screenshots as artifacts and list their relative paths in manual-results.json."
   - id: ABS-08
     criterion: A review progress dashboard shows per-reviewer completion counts or percentages that match the actual review state in real time.
     weight: 2

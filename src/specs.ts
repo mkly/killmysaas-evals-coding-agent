@@ -118,6 +118,13 @@ function validateSpec(raw: any, file: string): Spec {
     if (dupId > 1) problems.push(`rubric id ${r.id} appears ${dupId} times in this spec`);
     return r as RubricItem;
   });
+  for (const [i, check] of (raw.supplemental_manual_checks ?? []).entries()) {
+    if (!check?.id || !check?.title || !check?.instructions) {
+      problems.push(
+        `supplemental_manual_checks[${i}] missing id, title, or instructions`,
+      );
+    }
+  }
 
   if (problems.length) {
     throw new Error(`Spec ${file} invalid:\n  - ${problems.join("\n  - ")}`);

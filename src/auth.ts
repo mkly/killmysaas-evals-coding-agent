@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
+import { ensureOwnerOnlyDir } from "./artifacts.js";
 import { BrowserSession } from "./browser.js";
 import type { EvalConfig } from "./types.js";
 
@@ -18,6 +19,22 @@ import type { EvalConfig } from "./types.js";
  */
 export const AUTH_DIR = ".auth";
 
+export function prepareAuthDirectory(
+  authDir = AUTH_DIR,
+  create = true,
+): boolean {
+  const stat = fs.lstatSync(authDir, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    throw new Error(`Refusing auth-state directory symlink: ${authDir}`);
+  }
+  if (stat && !stat.isDirectory()) {
+    throw new Error(`Auth-state path is not a directory: ${authDir}`);
+  }
+  if (!stat && !create) return false;
+  ensureOwnerOnlyDir(authDir);
+  return true;
+}
+
 export function authStatePath(persona: string, targetUrl: string): string {
   // Scope by origin so states from different submissions never collide.
   const host = new URL(targetUrl).host.replace(/[^a-z0-9.-]/gi, "_");
@@ -25,6 +42,7 @@ export function authStatePath(persona: string, targetUrl: string): string {
 }
 
 export function hasAuthState(persona: string, targetUrl: string): boolean {
+  if (!prepareAuthDirectory(AUTH_DIR, false)) return false;
   return fs.existsSync(authStatePath(persona, targetUrl));
 }
 
@@ -40,6 +58,7 @@ export async function captureAuth(
    */
   autoClick?: string,
 ): Promise<string> {
+  prepareAuthDirectory();
   const target = authStatePath(persona, config.url);
   const session = new BrowserSession(
     path.join(AUTH_DIR, "_scratch"),

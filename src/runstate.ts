@@ -8,6 +8,7 @@
  * `sbek score` read it so no one has to paste a timestamp around.
  */
 import fs from "node:fs";
+import { writeOwnerOnlyFile } from "./artifacts.js";
 
 export const CURRENT_RUN_FILE = ".sbek-current-run";
 
@@ -21,7 +22,7 @@ export function readCurrentRun(): string | null {
 }
 
 export function writeCurrentRun(runDir: string): void {
-  fs.writeFileSync(CURRENT_RUN_FILE, runDir + "\n");
+  writeOwnerOnlyFile(CURRENT_RUN_FILE, runDir + "\n");
 }
 
 /** The run to operate on: an explicit --run flag, else the current run. */

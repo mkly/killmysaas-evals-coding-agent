@@ -47,6 +47,12 @@ export interface RubricItem {
   manual_instructions?: string;
 }
 
+export interface SupplementalManualCheck {
+  id: string;
+  title: string;
+  instructions: string;
+}
+
 export interface Scenario {
   id: string; // e.g. "CFP-S1"
   name: string;
@@ -75,6 +81,8 @@ export interface Spec {
   personas?: string[];
   scenarios: Scenario[];
   rubric: RubricItem[];
+  /** Non-scoring checks kept separate from rubric verdict replacement. */
+  supplemental_manual_checks?: SupplementalManualCheck[];
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +186,8 @@ export interface AreaScore {
    * low coverage is a weak signal — read them together.
    */
   coveragePct: number;
+  /** Presentation-only warning; scoring arithmetic is unchanged. */
+  coverageWarning: string | null;
   pendingManual: string[]; // rubric ids awaiting human verification
   /** Same points, sliced by problem type instead of by area. */
   byType: Partial<Record<RubricType, WeightSlice>>;
@@ -185,6 +195,12 @@ export interface AreaScore {
   defects: Defect[];
   notes: string;
   scenarios: ScenarioEvidence[];
+}
+
+export interface EvaluatorFingerprint {
+  sha: string | null;
+  dirty: boolean;
+  treeHash: string;
 }
 
 export interface RunReport {
@@ -201,6 +217,8 @@ export interface RunReport {
   overallPct: number | null;
   /** Area-weighted share of required-area rubric weight that was actually scored. */
   overallCoveragePct: number;
+  /** Presentation-only warning; scoring arithmetic and threshold behavior are unchanged. */
+  coverageWarning: string | null;
   /**
    * Required-area points sliced by problem type. Pooled by raw rubric weight
    * (not area-weighted) — types cut across areas.
@@ -212,6 +230,8 @@ export interface RunReport {
    */
   scoreWithheld: boolean;
   manualPending: number;
+  manualVerificationComplete: boolean;
+  evaluator?: EvaluatorFingerprint;
 }
 
 // ---------------------------------------------------------------------------

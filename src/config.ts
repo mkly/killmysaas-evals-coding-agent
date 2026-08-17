@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { enforceOwnerOnlyFile, prepareRunDir } from "./artifacts.js";
 import type { EvalConfig } from "./types.js";
 
 export const KIT_VERSION = "0.1.0";
@@ -51,6 +52,7 @@ export function loadConfig(args: CliArgs): EvalConfig {
   let fileConfig: Partial<EvalConfig> = {};
   const configPath = typeof args.flags.config === "string" ? args.flags.config : "evalconfig.json";
   if (fs.existsSync(configPath)) {
+    enforceOwnerOnlyFile(configPath);
     fileConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
   }
 
@@ -59,6 +61,10 @@ export function loadConfig(args: CliArgs): EvalConfig {
     throw new Error(
       "No target URL. Pass --url <submission url> or set \"url\" in evalconfig.json",
     );
+  }
+  const parsedUrl = new URL(url);
+  if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+    throw new Error(`Unsupported submission URL protocol: ${parsedUrl.protocol}`);
   }
 
   const csv = (v: unknown) =>
@@ -94,6 +100,6 @@ export function loadConfig(args: CliArgs): EvalConfig {
 export function newRunDir(root = "runs"): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const dir = path.join(root, stamp);
-  fs.mkdirSync(dir, { recursive: true });
+  prepareRunDir(dir);
   return dir;
 }

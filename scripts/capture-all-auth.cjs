@@ -1,5 +1,6 @@
 const { chromium } = require('playwright');
 const fs = require('fs');
+const { randomUUID } = require('node:crypto');
 const http = require('http');
 
 const PERSONAS = [
@@ -41,9 +42,15 @@ function getLatestLinkFor(email) {
 }
 
 async function capture() {
-  if (!fs.existsSync('.auth')) {
-    fs.mkdirSync('.auth', { recursive: true });
+  const authDir = fs.lstatSync('.auth', { throwIfNoEntry: false });
+  if (authDir?.isSymbolicLink()) {
+    throw new Error('Refusing auth-state directory symlink: .auth');
   }
+  if (authDir && !authDir.isDirectory()) {
+    throw new Error('Auth-state path is not a directory: .auth');
+  }
+  if (!authDir) fs.mkdirSync('.auth', { mode: 0o700 });
+  fs.chmodSync('.auth', 0o700);
 
   const browser = await chromium.launch({ headless: true });
 
@@ -67,7 +74,21 @@ async function capture() {
     
     console.log(`Final URL for ${persona.name}: ${page.url()}`);
     const outPath = `.auth/localhost_3000.${persona.name}.json`;
-    await context.storageState({ path: outPath });
+    const existing = fs.lstatSync(outPath, { throwIfNoEntry: false });
+    if (existing?.isSymbolicLink()) throw new Error(`Refusing auth-state symlink: ${outPath}`);
+    const temporaryPath = `${outPath}.${randomUUID()}.tmp`;
+    const fd = fs.openSync(
+      temporaryPath,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW || 0),
+      0o600,
+    );
+    fs.closeSync(fd);
+    await context.storageState({ path: temporaryPath });
+    fs.chmodSync(temporaryPath, 0o600);
+    fs.renameSync(temporaryPath, outPath);
     console.log(`Saved auth state to ${outPath}`);
     await context.close();
   }

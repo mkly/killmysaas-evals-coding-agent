@@ -85,8 +85,15 @@ serious defects.
 
 Manual items — emails actually arriving, calendar exports, what a second account
 can see — cannot be judged from this evidence and land in
-`manual-checklist.md`. A human fills `manual-results.json`, then
+`manual-checklist.md`. A human fills `manual-results.json`, listing supporting
+files under `evidence_refs` as paths relative to the run directory, then
 `npx --no-install tsx src/cli.ts finalize --run runs/<stamp>` folds them in.
+Each manual verdict replaces the whole criterion. Missing, escaping, or
+out-of-run evidence paths are rejected.
+
+The run's `manifest.json` pins the evaluator tree. `rescore` and `finalize`
+refuse source/spec drift and write `evaluator-drift.json`; operator corrections
+to finalized criteria belong in the persisted area judgement file.
 
 ## Verdicts
 

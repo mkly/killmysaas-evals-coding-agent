@@ -13,7 +13,16 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { ScenarioEvidence, Spec } from "./types.js";
+import {
+  enforceOwnerOnlyFile,
+  ensureOwnerOnlyDir,
+  writeOwnerOnlyFile,
+} from "./artifacts.js";
+import {
+  redactAreaJudgement,
+  redactScenarioEvidenceWithValues,
+} from "./redaction.js";
+import type { AreaJudgement, ScenarioEvidence, Spec } from "./types.js";
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "… (truncated)" : s);
 
@@ -25,13 +34,71 @@ export function judgementPath(runDir: string, area: string): string {
   return path.join(runDir, "judgements", `${area}.json`);
 }
 
+export function writeAreaJudgement(
+  runDir: string,
+  judgement: AreaJudgement,
+  sensitiveValues: Iterable<string> = [],
+): AreaJudgement {
+  const redacted = redactAreaJudgement(judgement, sensitiveValues);
+  const file = judgementPath(runDir, judgement.area);
+  ensureOwnerOnlyDir(path.dirname(file));
+  writeOwnerOnlyFile(file, JSON.stringify(redacted, null, 2));
+  return redacted;
+}
+
+function migrateSensitiveScreenshotPaths(
+  runDir: string,
+  scenarioId: string,
+  original: ScenarioEvidence,
+  redacted: ScenarioEvidence,
+): ScenarioEvidence {
+  const screenshots = redacted.screenshots.flatMap((screenshot, index) => {
+    const originalScreenshot = original.screenshots[index];
+    if (!originalScreenshot || originalScreenshot.path === screenshot.path) {
+      return [screenshot];
+    }
+    const source = resolveScreenshotPath(runDir, scenarioId, originalScreenshot.path);
+    if (!source) return [];
+    const extension = path.extname(source.absPath);
+    const screenshotDir = path.join(runDir, scenarioId, "screenshots");
+    ensureOwnerOnlyDir(screenshotDir);
+    let suffix = index + 1;
+    let relativePath = `screenshots/redacted-sensitive-${String(suffix).padStart(3, "0")}${extension}`;
+    let destination = path.join(runDir, scenarioId, relativePath);
+    while (fs.existsSync(destination)) {
+      suffix += 1;
+      relativePath = `screenshots/redacted-sensitive-${String(suffix).padStart(3, "0")}${extension}`;
+      destination = path.join(runDir, scenarioId, relativePath);
+    }
+    fs.renameSync(source.absPath, destination);
+    enforceOwnerOnlyFile(destination);
+    return [{ ...screenshot, path: relativePath }];
+  });
+  return { ...redacted, screenshots };
+}
+
 /** Evidence for every scenario in an area; scenarios never run get a placeholder. */
-export function loadAreaEvidence(runDir: string, spec: Spec): ScenarioEvidence[] {
+export function loadAreaEvidence(
+  runDir: string,
+  spec: Spec,
+  sensitiveValues: Iterable<string> = [],
+  fallbackEvidence: readonly ScenarioEvidence[] = [],
+): ScenarioEvidence[] {
   return spec.scenarios.map((sc) => {
     const file = evidencePath(runDir, sc.id);
     if (fs.existsSync(file)) {
-      return JSON.parse(fs.readFileSync(file, "utf8")) as ScenarioEvidence;
+      const evidence = JSON.parse(fs.readFileSync(file, "utf8")) as ScenarioEvidence;
+      const redacted = migrateSensitiveScreenshotPaths(
+        runDir,
+        sc.id,
+        evidence,
+        redactScenarioEvidenceWithValues(evidence, sensitiveValues),
+      );
+      writeOwnerOnlyFile(file, JSON.stringify(redacted, null, 2));
+      return redacted;
     }
+    const fallback = fallbackEvidence.find((evidence) => evidence.scenarioId === sc.id);
+    if (fallback) return redactScenarioEvidenceWithValues(fallback, sensitiveValues);
     const now = new Date().toISOString();
     return {
       scenarioId: sc.id,
@@ -111,6 +178,36 @@ function jpegSize(file: string): { w: number; h: number } | null {
   return null;
 }
 
+export interface ResolvedScreenshot {
+  absPath: string;
+  href: string;
+}
+
+function isContained(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+export function resolveScreenshotPath(
+  runDir: string,
+  scenarioId: string,
+  relativePath: string,
+): ResolvedScreenshot | null {
+  if (path.isAbsolute(scenarioId) || path.isAbsolute(relativePath)) return null;
+  const absoluteRun = path.resolve(runDir);
+  const scenarioRoot = path.resolve(absoluteRun, scenarioId);
+  if (!isContained(absoluteRun, scenarioRoot)) return null;
+  const candidate = path.resolve(scenarioRoot, relativePath);
+  if (!isContained(scenarioRoot, candidate) || !fs.existsSync(candidate)) return null;
+  const realRun = fs.realpathSync(absoluteRun);
+  const realCandidate = fs.realpathSync(candidate);
+  if (!isContained(realRun, realCandidate) || !fs.statSync(realCandidate).isFile()) return null;
+  return {
+    absPath: realCandidate,
+    href: path.relative(absoluteRun, candidate).split(path.sep).join("/"),
+  };
+}
+
 /**
  * Allocate the image budget fairly across scenarios (round-robin from each
  * scenario's tail) so an image-heavy final scenario can't evict all evidence
@@ -123,12 +220,12 @@ export function selectScreenshots(
   let oversized = 0;
   const perScenario = evidence.map((ev) =>
     ev.screenshots
-      .map((s) => ({
-        label: `${ev.scenarioId}/${s.path}`,
-        abs: path.join(runDir, ev.scenarioId, ...s.path.split("/")),
-      }))
+      .map((s) => {
+        const resolved = resolveScreenshotPath(runDir, ev.scenarioId, s.path);
+        return resolved ? { label: resolved.href, abs: resolved.absPath } : null;
+      })
+      .filter((s): s is { label: string; abs: string } => s !== null)
       .filter((s) => {
-        if (!fs.existsSync(s.abs)) return false;
         const dim = jpegSize(s.abs);
         if (dim && (dim.w > MAX_IMAGE_EDGE || dim.h > MAX_IMAGE_EDGE)) {
           oversized++;

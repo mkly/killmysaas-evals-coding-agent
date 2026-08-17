@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { openOwnerOnlyWriteStream } from "./artifacts.js";
 
 /**
  * Run logging. Everything goes to stdout AND to <runDir>/run.log, so progress
@@ -10,7 +11,7 @@ let stream: fs.WriteStream | undefined;
 
 export function initLog(runDir: string): string {
   const file = path.join(runDir, "run.log");
-  stream = fs.createWriteStream(file, { flags: "a" });
+  stream = openOwnerOnlyWriteStream(file);
   return file;
 }
 
