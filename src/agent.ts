@@ -168,7 +168,10 @@ export async function runScenario(opts: {
           kind: "tool_call",
           tool: tu.name,
           detail: clip(
-            redactKnownValues(redactToolCallDetail(tu.name, input), sensitiveValues),
+            redactKnownValues(
+              redactToolCallDetail(tu.name, input, sensitiveValues),
+              sensitiveValues,
+            ),
             400,
           ),
         });

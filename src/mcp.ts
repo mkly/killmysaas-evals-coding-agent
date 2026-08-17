@@ -247,7 +247,10 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
     kind: "tool_call",
     tool: name,
     detail: clip(
-      redactKnownValues(redactToolCallDetail(name, input), s.sensitiveValues),
+      redactKnownValues(
+        redactToolCallDetail(name, input, s.sensitiveValues),
+        s.sensitiveValues,
+      ),
       400,
     ),
   });

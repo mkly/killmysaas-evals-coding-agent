@@ -135,12 +135,17 @@ export function sensitiveConfigValues(config: EvalConfig): string[] {
 export function redactToolCallDetail(
   tool: string,
   input: Readonly<Record<string, unknown>>,
+  sensitiveValues: Iterable<string> = [],
 ): string {
-  if (tool === "navigate" && typeof input.url === "string") {
-    return JSON.stringify({ ...input, url: redactUrl(input.url) });
+  const sanitized = redactJsonValue(input, sensitiveValues);
+  if (!isRecord(sanitized)) {
+    throw new Error("Tool-call redaction must preserve an object payload");
   }
-  if (tool !== "fill") return JSON.stringify(input);
-  return JSON.stringify({ ...input, text: REDACTED });
+  if (tool === "navigate" && typeof sanitized.url === "string") {
+    return JSON.stringify({ ...sanitized, url: redactUrl(sanitized.url) });
+  }
+  if (tool !== "fill") return JSON.stringify(sanitized);
+  return JSON.stringify({ ...sanitized, text: REDACTED });
 }
 
 export function redactedFillResult(): string {
@@ -166,7 +171,9 @@ export function redactTranscript(
     if (entry.kind === "tool_call" && entry.tool === "fill") {
       try {
         const parsed: unknown = JSON.parse(entry.detail);
-        if (isRecord(parsed)) detail = redactToolCallDetail("fill", parsed);
+        if (isRecord(parsed)) {
+          detail = redactToolCallDetail("fill", parsed, filledValues);
+        }
       } catch {
         detail = REDACTED;
       }

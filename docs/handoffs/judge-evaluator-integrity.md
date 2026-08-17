@@ -15,6 +15,21 @@
   ```bash
   git rev-parse HEAD
   ```
+- Shutdown follow-up: before local worktree retirement, the lane added a focused
+  recursive `fill` transcript regression in `src/redaction.test.ts`. The final
+  pushed branch tip includes that test and this updated handoff; use
+  `git rev-parse HEAD` after fetching the branch to resolve the exact checkpoint.
+- Shutdown follow-up verification:
+  - `pnpm exec node --import tsx --test src/redaction.test.ts` — **6 passed**
+  - `pnpm typecheck` — **passed**
+  - `git diff --check` — **passed**
+  - direct `redactTranscript()` driver — nested password, encoded fill value,
+    and bearer material were all redacted
+- The full `pnpm test` suite still has one unrelated pre-existing failure in
+  `src/scoring.test.ts` (`reportable partial coverage remains visibly
+  provisional` expects `Incomplete evidence: 60%`). This checkpoint does not
+  modify `src/scoring.ts` or `src/scoring.test.ts`; resolve that mismatch before
+  claiming a fully green evaluator release.
 
 ## Pull request
 

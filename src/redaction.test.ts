@@ -4,6 +4,7 @@ import {
   REDACTED,
   redactJsonValue,
   redactKnownValues,
+  redactTranscript,
   redactUrl,
 } from "./redaction.js";
 
@@ -118,4 +119,39 @@ test("known-secret redaction covers form, case, and repeated encodings", () => {
   for (const form of forms) assert.equal(redacted.includes(form), false);
   assert.equal(redacted.includes("b%252F"), false);
   assert.match(redacted, /\[REDACTED\]/);
+});
+
+test("fill transcript redaction recursively sanitizes the final structure", () => {
+  // Given
+  const secret = "nested fill marker a b/c";
+  const encoded = encodeURIComponent(secret);
+  const bearer = "Bearer synthetic-bearer-material-123456";
+  const detail = JSON.stringify({
+    ref: "e7",
+    text: "safe top-level value",
+    nested: {
+      password: secret,
+      structured: JSON.stringify({ token: secret }),
+    },
+    values: [secret, encoded, { authorization: bearer }],
+  });
+
+  // When
+  const [entry] = redactTranscript(
+    [{ turn: 1, kind: "tool_call", tool: "fill", detail }],
+    [secret],
+  );
+
+  // Then
+  assert.equal(entry.detail.includes(secret), false);
+  assert.equal(entry.detail.includes(encoded), false);
+  assert.equal(entry.detail.includes("synthetic-bearer-material"), false);
+  assert.match(entry.detail, /\[REDACTED\]/);
+  const sanitized = JSON.parse(entry.detail);
+  assert.equal(sanitized.ref, "e7");
+  assert.equal(sanitized.text, REDACTED);
+  assert.equal(sanitized.nested.password, REDACTED);
+  assert.equal(sanitized.values[0], REDACTED);
+  assert.equal(sanitized.values[1], REDACTED);
+  assert.equal(sanitized.values[2].authorization, REDACTED);
 });
