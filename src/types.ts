@@ -186,6 +186,8 @@ export interface AreaScore {
    * low coverage is a weak signal — read them together.
    */
   coveragePct: number;
+  /** Evidence coverage discounted for unresolved manual halves of auto-partial items. */
+  reportableCoveragePct: number;
   /** Presentation-only warning; scoring arithmetic is unchanged. */
   coverageWarning: string | null;
   pendingManual: string[]; // rubric ids awaiting human verification
@@ -217,6 +219,8 @@ export interface RunReport {
   overallPct: number | null;
   /** Area-weighted share of required-area rubric weight that was actually scored. */
   overallCoveragePct: number;
+  /** Coverage eligible for a qualified headline after manual halves are complete. */
+  overallReportableCoveragePct: number;
   /** Presentation-only warning; scoring arithmetic and threshold behavior are unchanged. */
   coverageWarning: string | null;
   /**

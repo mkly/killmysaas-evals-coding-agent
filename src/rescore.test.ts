@@ -49,6 +49,14 @@ test("rescore restores ABS-14 from the persisted judgement correction", () => {
   writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(legacyReport, null, 2));
   const judgementDir = path.join(runDir, "judgements");
   ensureOwnerOnlyDir(judgementDir);
+  const screenshotPath = path.join(
+    runDir,
+    "ABS-S3",
+    "screenshots",
+    "004-result.jpg",
+  );
+  fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+  fs.writeFileSync(screenshotPath, "persisted evidence");
   writeOwnerOnlyFile(
     path.join(judgementDir, "abstract-management.json"),
     JSON.stringify({

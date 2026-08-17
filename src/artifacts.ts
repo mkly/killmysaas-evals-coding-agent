@@ -1,9 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { assertNoSymlinkComponents } from "./path-security.js";
+export {
+  assertNoSymlinkComponents,
+  resolveContainedRunFile,
+} from "./path-security.js";
 
 export const OWNER_ONLY_FILE_MODE = 0o600;
 export const OWNER_ONLY_DIR_MODE = 0o700;
+
+export interface ArtifactTreeInventory {
+  readonly directories: readonly string[];
+  readonly files: readonly string[];
+}
+
+export interface HardenedArtifactCounts {
+  readonly directories: number;
+  readonly files: number;
+}
 
 function rejectSymbolicLink(targetPath: string): void {
   const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
@@ -12,18 +27,79 @@ function rejectSymbolicLink(targetPath: string): void {
   }
 }
 
-function rejectArtifactTreeSymlinks(rootPath: string): void {
-  for (const child of fs.readdirSync(rootPath)) {
-    const childPath = path.join(rootPath, child);
-    const stat = fs.lstatSync(childPath);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing symbolic link inside evaluator artifact tree: ${childPath}`);
+export function inspectArtifactTree(rootPath: string): ArtifactTreeInventory {
+  const absoluteRoot = path.resolve(rootPath);
+  assertNoSymlinkComponents(absoluteRoot);
+  const rootStat = fs.lstatSync(absoluteRoot, { throwIfNoEntry: false });
+  if (!rootStat) throw new Error(`Run directory not found: ${rootPath}`);
+  if (rootStat.isSymbolicLink()) {
+    throw new Error(`Refusing symbolic link inside evaluator artifact tree: ${absoluteRoot}`);
+  }
+  if (!rootStat.isDirectory()) throw new Error(`Run path is not a directory: ${rootPath}`);
+
+  const directories = [absoluteRoot];
+  const files: string[] = [];
+  const visit = (directory: string): void => {
+    for (const child of fs.readdirSync(directory).sort()) {
+      const childPath = path.join(directory, child);
+      const stat = fs.lstatSync(childPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing symbolic link inside evaluator artifact tree: ${childPath}`);
+      }
+      if (stat.isDirectory()) {
+        directories.push(childPath);
+        visit(childPath);
+        continue;
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Refusing non-file artifact inside evaluator tree: ${childPath}`);
+      }
+      files.push(childPath);
     }
-    if (stat.isDirectory()) rejectArtifactTreeSymlinks(childPath);
+  };
+  visit(absoluteRoot);
+  return { directories, files };
+}
+
+function fchmodNoFollow(
+  targetPath: string,
+  mode: number,
+  expectedKind: "directory" | "file",
+): void {
+  const fd = fs.openSync(
+    targetPath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    const matches = expectedKind === "directory" ? stat.isDirectory() : stat.isFile();
+    if (!matches) {
+      throw new Error(
+        `Artifact changed type while hardening (${expectedKind} expected): ${targetPath}`,
+      );
+    }
+    fs.fchmodSync(fd, mode);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
+export function hardenArtifactTree(rootPath: string): HardenedArtifactCounts {
+  const inventory = inspectArtifactTree(rootPath);
+  for (const filePath of inventory.files) {
+    fchmodNoFollow(filePath, OWNER_ONLY_FILE_MODE, "file");
+  }
+  for (const directory of [...inventory.directories].reverse()) {
+    fchmodNoFollow(directory, OWNER_ONLY_DIR_MODE, "directory");
+  }
+  return {
+    directories: inventory.directories.length,
+    files: inventory.files.length,
+  };
+}
+
 export function ensureOwnerOnlyDir(dirPath: string): void {
+  assertNoSymlinkComponents(dirPath);
   rejectSymbolicLink(dirPath);
   fs.mkdirSync(dirPath, { recursive: true, mode: OWNER_ONLY_DIR_MODE });
   fs.chmodSync(dirPath, OWNER_ONLY_DIR_MODE);
@@ -63,18 +139,30 @@ export function prepareRunDir(runDir: string): void {
       `Refusing non-run directory: ${runDir}. Use a new or empty directory, or an existing sbek run.`,
     );
   }
-  rejectArtifactTreeSymlinks(runDir);
-  fs.chmodSync(runDir, OWNER_ONLY_DIR_MODE);
+  hardenArtifactTree(runDir);
 }
 
 export function enforceOwnerOnlyFile(filePath: string): void {
-  fs.chmodSync(filePath, OWNER_ONLY_FILE_MODE);
+  assertNoSymlinkComponents(filePath);
+  const fd = fs.openSync(
+    filePath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    if (!fs.fstatSync(fd).isFile()) {
+      throw new Error(`Artifact path is not a regular file: ${filePath}`);
+    }
+    fs.fchmodSync(fd, OWNER_ONLY_FILE_MODE);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function writeOwnerOnlyFile(
   filePath: string,
   data: string | NodeJS.ArrayBufferView,
 ): void {
+  assertNoSymlinkComponents(filePath);
   rejectSymbolicLink(filePath);
   const fd = fs.openSync(
     filePath,

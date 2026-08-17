@@ -9,6 +9,10 @@ import {
   type Page,
 } from "playwright";
 import { ensureOwnerOnlyDir, replaceOwnerOnlyFile } from "./artifacts.js";
+import {
+  containsSensitiveData,
+  redactKnownValues,
+} from "./redaction.js";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -116,6 +120,7 @@ export class BrowserSession {
   private pendingNotes: string[] = [];
   /** ref -> iframe-hosted rich-text editor (TinyMCE and friends). */
   private frameEditors = new Map<string, Frame>();
+  private readonly sensitiveValues = new Set<string>();
   /**
    * ref -> the frame that owns it. Refs living in a child iframe cannot be
    * resolved from the main frame, so every lookup has to go through here.
@@ -128,7 +133,12 @@ export class BrowserSession {
     private readonly targetOrigin: string,
     /** Playwright storageState file to restore (pre-authenticated persona). */
     private readonly storageStatePath?: string,
-  ) {}
+    sensitiveValues: Iterable<string> = [],
+  ) {
+    for (const value of sensitiveValues) {
+      if (value) this.sensitiveValues.add(value);
+    }
+  }
 
   async start(): Promise<void> {
     this.browser = await chromium.launch({ headless: this.headless });
@@ -174,10 +184,16 @@ export class BrowserSession {
 
   private attachPageHandlers(page: Page): void {
     page.on("dialog", async (dialog) => {
+      const message = redactKnownValues(dialog.message(), this.sensitiveValues);
       this.pendingNotes.push(
-        `Native ${dialog.type()} dialog appeared with message "${dialog.message()}" — it was accepted.`,
+        `Native ${dialog.type()} dialog appeared with message "${message}" — it was accepted.`,
       );
       await dialog.accept().catch(() => {});
+    });
+    page.on("pageerror", (error) => {
+      this.pendingNotes.push(
+        `Page error: ${redactKnownValues(error.message, this.sensitiveValues)}`,
+      );
     });
   }
 
@@ -235,7 +251,9 @@ export class BrowserSession {
 
   private drainNotes(): string {
     if (this.pendingNotes.length === 0) return "";
-    const notes = this.pendingNotes.map((n) => `NOTE: ${n}`).join("\n");
+    const notes = this.pendingNotes
+      .map((note) => `NOTE: ${redactKnownValues(note, this.sensitiveValues)}`)
+      .join("\n");
     this.pendingNotes = [];
     return notes + "\n\n";
   }
@@ -314,7 +332,7 @@ export class BrowserSession {
       elementList = (elementList ? elementList + "\n" : "") + editorLines.join("\n");
     }
 
-    return [
+    return redactKnownValues([
       this.drainNotes() + (originMsg ? originMsg + "\n" : "") + `URL: ${url}`,
       `TITLE: ${title}`,
       ``,
@@ -329,7 +347,7 @@ export class BrowserSession {
         : []),
       `INTERACTIVE ELEMENTS (use these refs with click/fill/select):`,
       elementList || "(none found)",
-    ].join("\n");
+    ].join("\n"), this.sensitiveValues);
   }
 
   /**
@@ -1014,6 +1032,7 @@ export class BrowserSession {
    * naive fill() reports them as unfillable, which reads as a missing feature.
    */
   async fill(ref: string, text: string): Promise<string> {
+    if (text) this.sensitiveValues.add(text);
     // A rich-text editor living in its own iframe, surfaced by snapshot().
     const frame = this.frameEditors.get(ref);
     if (frame) {
@@ -1022,7 +1041,7 @@ export class BrowserSession {
       await this.page.keyboard.press("ControlOrMeta+a");
       await this.page.keyboard.press("Delete");
       await body.pressSequentially(text, { delay: 5 });
-      return this.drainNotes() + `Filled rich-text editor ${ref} with: ${text.slice(0, 120)}`;
+      return this.drainNotes() + `Filled rich-text editor ${ref} with: [REDACTED]`;
     }
 
     const loc = this.refLocator(ref);
@@ -1065,7 +1084,7 @@ export class BrowserSession {
       if (TEMPORAL_FORMATS[meta.type]) {
         const norm = normalizeTemporal(meta.type, text);
         if (!norm) {
-          return `ERROR: ${ref} is <input type=${meta.type}> and "${text}" could not be parsed as a ${meta.type}. Supply it as ${TEMPORAL_FORMATS[meta.type]}.`;
+        return `ERROR: ${ref} is <input type=${meta.type}> and the supplied value could not be parsed as a ${meta.type}. Supply it as ${TEMPORAL_FORMATS[meta.type]}.`;
         }
         await loc.fill(norm);
         return (
@@ -1076,7 +1095,7 @@ export class BrowserSession {
       }
 
       await loc.fill(text);
-      return this.drainNotes() + `Filled ${ref} with: ${text.slice(0, 120)}`;
+      return this.drainNotes() + `Filled ${ref} with: [REDACTED]`;
     }
 
     const typeInto = async (target: ReturnType<typeof this.refLocator>) => {
@@ -1088,7 +1107,7 @@ export class BrowserSession {
 
     if ((await loc.getAttribute("contenteditable")) === "true") {
       await typeInto(loc);
-      return this.drainNotes() + `Filled ${ref} with: ${text.slice(0, 120)}`;
+      return this.drainNotes() + `Filled ${ref} with: [REDACTED]`;
     }
 
     // Inline rich-text editors nest the editable surface below the labelled
@@ -1096,7 +1115,7 @@ export class BrowserSession {
     const nested = loc.locator('[contenteditable="true"]').first();
     if ((await nested.count()) > 0) {
       await typeInto(nested);
-      return this.drainNotes() + `Filled nested rich-text area under ${ref} with: ${text.slice(0, 120)}`;
+      return this.drainNotes() + `Filled nested rich-text area under ${ref} with: [REDACTED]`;
     }
 
     // Classic TinyMCE: the editable body lives inside an iframe under the wrapper.
@@ -1108,7 +1127,7 @@ export class BrowserSession {
       await this.page.keyboard.press("ControlOrMeta+a");
       await this.page.keyboard.press("Delete");
       await body.pressSequentially(text, { delay: 5 });
-      return this.drainNotes() + `Filled editor iframe under ${ref} with: ${text.slice(0, 120)}`;
+      return this.drainNotes() + `Filled editor iframe under ${ref} with: [REDACTED]`;
     }
 
     // Click-to-edit. CRM-style contact fields render the current value as
@@ -1586,9 +1605,65 @@ export class BrowserSession {
    * captures are clipped to a safe height: the Messages API rejects images
    * over 8000px on a side, and both the agent and the judge consume these.
    */
+  private async assertScreenshotSafe(): Promise<void> {
+    const exposure = await this.page.evaluate(() => {
+      const controls = Array.from(
+        document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+          "input, textarea",
+        ),
+      ).filter((element) => {
+        if (element instanceof HTMLInputElement && element.type === "hidden") {
+          return false;
+        }
+        const style = getComputedStyle(element);
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          element.getClientRects().length > 0
+        );
+      });
+      const credentialField = controls.some((element) => {
+        if (!(element instanceof HTMLInputElement)) return false;
+        const descriptor = [
+          element.type,
+          element.name,
+          element.id,
+          element.autocomplete,
+        ]
+          .join(" ")
+          .toLowerCase();
+        return /(password|passwd|credential|access.?token|api.?key)/.test(
+          descriptor,
+        );
+      });
+      return {
+        credentialField,
+        text: document.body?.innerText ?? "",
+        values: controls.map((element) => element.value).filter(Boolean),
+      };
+    });
+    const visibleState = [
+      this.page.url(),
+      exposure.text,
+      ...exposure.values,
+    ].join("\n");
+    if (
+      exposure.credentialField ||
+      containsSensitiveData(visibleState, this.sensitiveValues)
+    ) {
+      throw new Error(
+        "Refusing screenshot: credential-bearing page state is visible",
+      );
+    }
+  }
+
   async screenshot(label: string, fullPage: boolean): Promise<{ relPath: string; base64: string }> {
+    await this.assertScreenshotSafe();
     this.shotCounter += 1;
-    const safe = label.replace(/[^a-z0-9-_]+/gi, "-").slice(0, 60) || "shot";
+    const safe =
+      redactKnownValues(label, this.sensitiveValues)
+        .replace(/[^a-z0-9-_]+/gi, "-")
+        .slice(0, 60) || "shot";
     // Forward slashes always: these appear in report.html href/src attributes.
     const relPath = `screenshots/${String(this.shotCounter).padStart(3, "0")}-${safe}.jpg`;
     const abs = path.join(this.evidenceDir, ...relPath.split("/"));

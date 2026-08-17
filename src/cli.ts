@@ -4,7 +4,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { ensureOwnerOnlyDir, prepareRunDir, writeOwnerOnlyFile } from "./artifacts.js";
 import { loadConfig, newRunDir, parseArgs, KIT_VERSION, MIN_COVERAGE_PCT } from "./config.js";
 import { loadFixtures, loadSpecs, selectSpecs } from "./specs.js";
-import { captureAuth, hasAuthState } from "./auth.js";
+import { AUTH_PERSONAS, captureAuth, hasAuthState } from "./auth.js";
 import { initLog, log, closeLog } from "./log.js";
 import { runScenario } from "./agent.js";
 import { judgeArea } from "./judge.js";
@@ -13,11 +13,12 @@ import {
   evidencePath,
   judgementPath,
   loadAreaEvidence,
+  parseAreaJudgementFile,
   renderEvidence,
   selectScreenshots,
   writeAreaJudgement,
 } from "./evidence.js";
-import { JUDGE_SYSTEM, JudgementSchema, renderRubric } from "./judgement.js";
+import { JUDGE_SYSTEM, renderRubric } from "./judgement.js";
 import { assertPinnedEvaluatorTree, pinEvaluatorTree } from "./evaluator.js";
 import {
   redactAreaScore,
@@ -25,6 +26,7 @@ import {
   sensitiveConfigValues,
 } from "./redaction.js";
 import { CURRENT_RUN_FILE, resolveRunDir, writeCurrentRun } from "./runstate.js";
+import { sanitizeLegacyRun } from "./sanitize.js";
 import type { AreaScore, RunReport, ScenarioEvidence } from "./types.js";
 
 const HELP = `sbek — SessionBoard Eval Kit v${KIT_VERSION}
@@ -45,13 +47,14 @@ Commands:
       [--dry-run]              Validate specs + print the plan; no browser, no API calls
       [--headed]               Show the browser window
       [--agent-model <id>] [--judge-model <id>]
-  auth --persona <name>        Sign in once by hand in a real browser window and save
+  auth --persona <${AUTH_PERSONAS.join("|")}>
+                               Sign in once by hand in a real browser window and save
        [--at /login]           the session, so scenarios for that persona start already
        [--click "<text>"]      logged in (for magic-link / OAuth submissions).
        [--url <url>]           --at opens a specific page instead of the site root.
                                --click "<text>" completes a one-click demo login with no
                                human step (headless); omit it for a hands-on login.
-                               Personas: organizer | speaker | reviewer | attendee
+                               Personas: ${AUTH_PERSONAS.join(" | ")}
 
 Run it yourself, inside Claude Code / Codex (no API key, no 'run' command).
 The agent already in your session does the browsing and the judging:
@@ -68,6 +71,8 @@ The agent already in your session does the browsing and the judging:
 
   rescore --run <dir>          Rebuild report.html/json from a run's stored evidence
                                and judgements (no API calls). Re-run finalize after.
+  sanitize --run <dir>         Redact and harden a legacy run without rescoring or
+      [--backup <dir>]         repinning; writes an owner-only backup and audit receipt.
   finalize --run <dir>         Merge manual-results.json into the report and rescore
 
 Environment:
@@ -107,6 +112,23 @@ async function main() {
     return;
   }
 
+  if (args.command === "sanitize") {
+    const runDir = String(args.flags.run ?? "");
+    if (!runDir) throw new Error("sanitize requires --run <dir>");
+    const config = loadConfig(args);
+    const receipt = sanitizeLegacyRun({
+      runDir,
+      backupDir:
+        typeof args.flags.backup === "string" ? args.flags.backup : undefined,
+      sensitiveValues: sensitiveConfigValues(config),
+    });
+    console.log(
+      `Sanitized ${runDir} without rescoring or repinning. ` +
+        `${receipt.redactedFileCount} file(s) redacted; backup: ${receipt.backupPath}`,
+    );
+    return;
+  }
+
   if (args.command === "rescore") {
     const runDir = String(args.flags.run ?? "");
     if (!runDir) throw new Error("rescore requires --run <dir>");
@@ -129,15 +151,12 @@ async function main() {
         area_notes: a.notes,
       };
       if (fs.existsSync(file)) {
-        const parsed = JudgementSchema.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
-        if (!parsed.success) {
-          throw new Error(
-            `${file} does not match the judgement schema:\n${parsed.error.issues
-              .map((issue) => `  ${issue.path.join(".")}: ${issue.message}`)
-              .join("\n")}`,
-          );
-        }
-        judgement = { area: a.area, ...parsed.data };
+        judgement = parseAreaJudgementFile(
+          runDir,
+          a.area,
+          sensitiveValues,
+        );
+        writeAreaJudgement(runDir, judgement, sensitiveValues);
       }
       return scoreArea(
         spec,
@@ -156,7 +175,7 @@ async function main() {
     });
     writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(rebuilt, null, 2));
     writeHtmlReport(runDir, rebuilt);
-    writeManualChecklist(runDir, specs, rebuilt);
+    writeManualChecklist(runDir, specs, rebuilt, sensitiveValues);
     console.log(
       `Rescored ${runDir}: ${rebuilt.overallPct ?? "n/a"}% over ${rebuilt.overallCoveragePct}% coverage, ${rebuilt.manualPending} manual item(s) pending.`,
     );
@@ -250,6 +269,7 @@ async function main() {
 
   if (args.command === "judge-brief") {
     const runDir = resolveRunDir(typeof args.flags.run === "string" ? args.flags.run : undefined);
+    assertPinnedEvaluatorTree(runDir, "judge-brief");
     const config = loadConfig(args);
     const sensitiveValues = sensitiveConfigValues(config);
     const areaSlug = String(args.flags.area ?? "");
@@ -343,28 +363,30 @@ async function main() {
         continue;
       }
 
-      const parsed = JudgementSchema.safeParse(JSON.parse(fs.readFileSync(file, "utf8")));
-      if (!parsed.success) {
-        throw new Error(
-          `${file} does not match the judgement schema:\n${parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`).join("\n")}`,
-        );
-      }
+      const judgement = parseAreaJudgementFile(
+        runDir,
+        spec.area,
+        sensitiveValues,
+      );
       const known = new Set(autoItems.map((r) => r.id));
-      const unknown = parsed.data.items.filter((i) => !known.has(i.id)).map((i) => i.id);
+      const unknown = judgement.items.filter((item) => !known.has(item.id)).map((item) => item.id);
       if (unknown.length) {
         throw new Error(
           `${file} scores rubric items that do not exist in ${spec.area}: ${unknown.join(", ")}`,
         );
       }
-      const missing = autoItems.filter((r) => !parsed.data.items.some((i) => i.id === r.id));
+      const missing = autoItems.filter(
+        (rubric) => !judgement.items.some((item) => item.id === rubric.id),
+      );
       if (missing.length) {
         console.log(
           `  ${spec.area}: judgement omits ${missing.map((m) => m.id).join(", ")} — those count as cannot_judge`,
         );
       }
+      writeAreaJudgement(runDir, judgement, sensitiveValues);
       const score = scoreArea(
         spec,
-        { area: spec.area, ...parsed.data },
+        judgement,
         evidence,
         sensitiveValues,
       );
@@ -386,7 +408,7 @@ async function main() {
     });
     writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
     writeHtmlReport(runDir, report);
-    writeManualChecklist(runDir, specs, report);
+    writeManualChecklist(runDir, specs, report, sensitiveValues);
 
     if (report.scoreWithheld) {
       console.log(
@@ -479,7 +501,7 @@ async function main() {
     });
     writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
     writeHtmlReport(runDir, report);
-    writeManualChecklist(runDir, specs, report);
+    writeManualChecklist(runDir, specs, report, sensitiveValues);
     return report;
   };
 

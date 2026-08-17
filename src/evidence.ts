@@ -16,8 +16,10 @@ import path from "node:path";
 import {
   enforceOwnerOnlyFile,
   ensureOwnerOnlyDir,
+  resolveContainedRunFile,
   writeOwnerOnlyFile,
 } from "./artifacts.js";
+import { JudgementSchema } from "./judgement.js";
 import {
   redactAreaJudgement,
   redactScenarioEvidenceWithValues,
@@ -34,16 +36,91 @@ export function judgementPath(runDir: string, area: string): string {
   return path.join(runDir, "judgements", `${area}.json`);
 }
 
+export function normalizeAutomaticEvidenceReference(
+  runDir: string,
+  area: string,
+  reference: string,
+): string {
+  const normalized = reference.trim();
+  if (/^obs:\s+\S/.test(normalized)) return normalized;
+  if (/^turn [1-9]\d*$/.test(normalized)) return normalized;
+  try {
+    const resolved = resolveContainedRunFile(
+      runDir,
+      normalized,
+      `Judgement ${area} evidence reference`,
+    );
+    return resolved.relativePath;
+  } catch (error) {
+    throw new Error(
+      `Judgement ${area} evidence reference "${normalized}" is invalid: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+export function normalizeAreaJudgementEvidenceRefs(
+  runDir: string,
+  judgement: AreaJudgement,
+): AreaJudgement {
+  return {
+    ...judgement,
+    items: judgement.items.map((item) => ({
+      ...item,
+      evidence_refs: item.evidence_refs.map((reference) =>
+        normalizeAutomaticEvidenceReference(runDir, judgement.area, reference),
+      ),
+    })),
+  };
+}
+
 export function writeAreaJudgement(
   runDir: string,
   judgement: AreaJudgement,
   sensitiveValues: Iterable<string> = [],
 ): AreaJudgement {
-  const redacted = redactAreaJudgement(judgement, sensitiveValues);
+  const redacted = normalizeAreaJudgementEvidenceRefs(
+    runDir,
+    redactAreaJudgement(judgement, sensitiveValues),
+  );
   const file = judgementPath(runDir, judgement.area);
   ensureOwnerOnlyDir(path.dirname(file));
-  writeOwnerOnlyFile(file, JSON.stringify(redacted, null, 2));
+  writeOwnerOnlyFile(
+    file,
+    JSON.stringify(
+      {
+        items: redacted.items,
+        defects: redacted.defects,
+        area_notes: redacted.area_notes,
+      },
+      null,
+      2,
+    ),
+  );
   return redacted;
+}
+
+export function parseAreaJudgementFile(
+  runDir: string,
+  area: string,
+  sensitiveValues: Iterable<string> = [],
+): AreaJudgement {
+  const file = judgementPath(runDir, area);
+  const parsed = JudgementSchema.safeParse(
+    JSON.parse(fs.readFileSync(file, "utf8")),
+  );
+  if (!parsed.success) {
+    throw new Error(
+      `${file} does not match the judgement schema:\n${parsed.error.issues
+        .map((issue) => `  ${issue.path.join(".")}: ${issue.message}`)
+        .join("\n")}`,
+    );
+  }
+  return normalizeAreaJudgementEvidenceRefs(
+    runDir,
+    redactAreaJudgement({ area, ...parsed.data }, sensitiveValues),
+  );
 }
 
 function migrateSensitiveScreenshotPaths(
@@ -75,6 +152,57 @@ function migrateSensitiveScreenshotPaths(
     return [{ ...screenshot, path: relativePath }];
   });
   return { ...redacted, screenshots };
+}
+
+export interface ScreenshotPathMigration {
+  readonly from: string;
+  readonly to: string;
+}
+
+function isScenarioEvidence(value: unknown): value is ScenarioEvidence {
+  if (!value || typeof value !== "object") return false;
+  const record = Object.fromEntries(Object.entries(value));
+  return (
+    typeof record.scenarioId === "string" &&
+    typeof record.scenarioName === "string" &&
+    typeof record.outcome === "string" &&
+    typeof record.summary === "string" &&
+    Array.isArray(record.observations) &&
+    Array.isArray(record.transcript) &&
+    Array.isArray(record.screenshots) &&
+    typeof record.startedAt === "string" &&
+    typeof record.finishedAt === "string" &&
+    typeof record.turns === "number"
+  );
+}
+
+export function sanitizeScenarioEvidenceFile(
+  runDir: string,
+  file: string,
+  sensitiveValues: Iterable<string>,
+): readonly ScreenshotPathMigration[] {
+  const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!isScenarioEvidence(parsed)) {
+    throw new Error(`Invalid scenario evidence structure: ${file}`);
+  }
+  const original = parsed;
+  const redacted = migrateSensitiveScreenshotPaths(
+    runDir,
+    original.scenarioId,
+    original,
+    redactScenarioEvidenceWithValues(original, sensitiveValues),
+  );
+  writeOwnerOnlyFile(file, JSON.stringify(redacted, null, 2));
+  return original.screenshots.flatMap((screenshot, index) => {
+    const migrated = redacted.screenshots[index];
+    if (!migrated || migrated.path === screenshot.path) return [];
+    return [
+      {
+        from: `${original.scenarioId}/${screenshot.path}`,
+        to: `${original.scenarioId}/${migrated.path}`,
+      },
+    ];
+  });
 }
 
 /** Evidence for every scenario in an area; scenarios never run get a placeholder. */

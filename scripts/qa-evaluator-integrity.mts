@@ -155,10 +155,11 @@ try {
     arguments: { ref: passwordRef, text: secret },
   });
   assert.match(toolText(fill), /Filled/);
-  await client.callTool({
+  const refusedScreenshot = await client.callTool({
     name: "screenshot",
     arguments: { label: "qa-password-filled", full_page: false },
   });
+  assert.match(toolText(refusedScreenshot), /credential-bearing page state/i);
   await client.callTool({
     name: "observe",
     arguments: { note: `Observed the synthetic password marker ${secret}.` },
@@ -178,6 +179,44 @@ try {
   });
   await client.close();
   client = null;
+
+  const legacyRunDir = path.join(tempRoot, "legacy-run");
+  const legacyBackupDir = path.join(tempRoot, "legacy-backup");
+  fs.cpSync(runDir, legacyRunDir, { recursive: true });
+  const legacyManifestPath = path.join(legacyRunDir, "manifest.json");
+  const legacyManifest = JSON.parse(fs.readFileSync(legacyManifestPath, "utf8"));
+  Object.assign(legacyManifest, {
+    evaluator: {
+      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      dirty: false,
+      treeHash: "qa-stale-evaluator-tree",
+    },
+  });
+  fs.writeFileSync(legacyManifestPath, JSON.stringify(legacyManifest, null, 2));
+  runCli([
+    "sanitize",
+    "--config",
+    configPath,
+    "--run",
+    legacyRunDir,
+    "--backup",
+    legacyBackupDir,
+  ]);
+  const sanitationReceipt = JSON.parse(
+    fs.readFileSync(path.join(legacyRunDir, "sanitation-receipt.json"), "utf8"),
+  );
+  const sanitizedLegacyEvidence = fs.readFileSync(
+    path.join(legacyRunDir, "AIA-S1", "evidence.json"),
+    "utf8",
+  );
+  assert.equal(sanitationReceipt.repinned, false);
+  assert.equal(
+    sanitationReceipt.sourceEvaluator.treeHash,
+    "qa-stale-evaluator-tree",
+  );
+  assert.equal(sanitizedLegacyEvidence.includes(secret), false);
+  assertPrivateTree(legacyRunDir);
+  assertPrivateTree(legacyBackupDir);
 
   runCli(["score", "--config", configPath, "--run", runDir, "--areas", "ai-agenda"]);
   const reportPath = path.join(runDir, "report.json");
@@ -200,8 +239,8 @@ try {
   assert.match(evidenceText, /\[REDACTED\]/);
   assert.match(evidenceText, /state=useful/);
   assert.match(evidenceText, /qa-password-filled/);
-  assert.match(reportBeforeRescore, /"coverageWarning": "Incomplete evidence:/);
-  assert.match(reportHtml, /Incomplete evidence/);
+  assert.match(reportBeforeRescore, /"coverageWarning": "Incomplete reportability:/);
+  assert.match(reportHtml, /Incomplete reportability/);
   assert.match(reportHtml, /Manual verification incomplete/);
   assert.match(
     fs.readFileSync(path.join(runDir, "manual-checklist.md"), "utf8"),
@@ -238,8 +277,9 @@ try {
   console.log(
     JSON.stringify(
       {
-        secretAbsentFromEvidenceAndReports: true,
-        deterministicRescore: true,
+      secretAbsentFromEvidenceAndReports: true,
+      legacySanitizeNoRepin: true,
+      deterministicRescore: true,
         privateRunTree: true,
         coverageWarningVisible: true,
         screenshots: reportScreenshots,

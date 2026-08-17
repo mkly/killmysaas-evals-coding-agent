@@ -53,6 +53,7 @@ export async function runScenario(opts: {
     config.headless ?? true,
     new URL(config.url).origin,
     preAuthed ? statePath : undefined,
+    sensitiveValues,
   );
 
   let outcome: ScenarioEvidence["outcome"] = "agent_error";
@@ -335,6 +336,18 @@ export async function runScenario(opts: {
           }
         }
 
+        if (typeof content === "string") {
+          content = redactKnownValues(content, sensitiveValues);
+        } else {
+          content = content.map((part) =>
+            part.type === "text"
+              ? {
+                  ...part,
+                  text: redactKnownValues(part.text, sensitiveValues),
+                }
+              : part,
+          );
+        }
         results.push({
           type: "tool_result",
           tool_use_id: tu.id,

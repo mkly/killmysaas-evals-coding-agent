@@ -159,7 +159,7 @@ test("known credentials scrub legacy evidence with truncated fill JSON", () => {
   assert.match(serialized, /\[REDACTED\]/);
 });
 
-test("low coverage area output labels a high score as incomplete evidence", () => {
+test("low coverage area output labels a high score as incomplete reportability", () => {
   // Given
   const spec = makeSpec();
   const area = scoreArea(spec, makeJudgement(), [makeEvidence("secret")]);
@@ -175,8 +175,8 @@ test("low coverage area output labels a high score as incomplete evidence", () =
     assert.equal(area.pct, 100);
     assert.equal(area.coveragePct, 50);
     assert.equal(Object.hasOwn(area, "coverageWarning"), true);
-    assert.match(html, /Incomplete evidence/i);
-    assert.match(html, /50%[^<]*judged/i);
+    assert.match(html, /Incomplete reportability/i);
+    assert.match(html, /50% evidence coverage/i);
   } finally {
     fs.rmSync(runDir, { recursive: true, force: true });
   }
@@ -210,6 +210,71 @@ test("HTML rendering rejects non-numeric persisted report fields", () => {
       /scenarios\.0\.turns must be a finite number/i,
     );
     assert.equal(fs.existsSync(path.join(runDir, "report.html")), false);
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test("pending auto-partial criteria keep reportability explicitly provisional", () => {
+  // Given
+  const partialSpec: Spec = {
+    area: "partial",
+    title: "Partial",
+    prefix: "PART",
+    area_weight: 100,
+    overview: "Automatic plus manual fixture.",
+    scenarios: [],
+    rubric: [
+      {
+        id: "PART-01",
+        criterion: "Automatic and manual halves both complete.",
+        weight: 1,
+        type: "rule",
+        testability: "auto-partial",
+        pass_criteria: "Automatic evidence passes.",
+        manual_instructions: "Verify the external half.",
+      },
+    ],
+  };
+  const area = scoreArea(
+    partialSpec,
+    {
+      area: "partial",
+      items: [
+        {
+          id: "PART-01",
+          verdict: "pass",
+          confidence: "high",
+          reasoning: "Automatic half passed.",
+          evidence_refs: ["obs: automatic evidence passed"],
+        },
+      ],
+      defects: [],
+      area_notes: "Manual half remains pending.",
+    },
+    [],
+  );
+  const report = buildReport({
+    targetUrl: "https://submission.example.test",
+    startedAt: "2026-08-16T00:00:00.000Z",
+    finishedAt: "2026-08-16T00:01:00.000Z",
+    models: { agent: "test", judge: "test" },
+    areas: [area],
+  });
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-partial-report-"));
+
+  try {
+    // When
+    writeHtmlReport(runDir, report);
+    const html = fs.readFileSync(path.join(runDir, "report.html"), "utf8");
+
+    // Then
+    assert.equal(area.coveragePct, 100);
+    assert.equal(area.reportableCoveragePct, 0);
+    assert.equal(report.overallCoveragePct, 100);
+    assert.equal(report.overallReportableCoveragePct, 0);
+    assert.match(html, /Provisional overall/i);
+    assert.doesNotMatch(html, />Overall: 100%</i);
   } finally {
     fs.rmSync(runDir, { recursive: true, force: true });
   }

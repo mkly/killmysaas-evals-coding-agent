@@ -5,42 +5,21 @@ import type {
   ScenarioEvidence,
   TranscriptEntry,
 } from "./types.js";
+import {
+  isRecord,
+  isSensitiveKeyName,
+  orderedSensitiveVariants,
+  parsedFillValue,
+  redactHighConfidenceSecrets,
+} from "./secret-patterns.js";
+export { sensitiveValueVariants } from "./secret-patterns.js";
 
-const REDACTED = "[REDACTED]";
+export const REDACTED = "[REDACTED]";
 const SENSITIVE_QUERY_KEY =
   /(token|secret|password|passwd|key|code|credential|signature|magic|reset|verify|invite)/i;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parsedFillValue(detail: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(detail);
-    if (!isRecord(parsed) || typeof parsed.text !== "string" || parsed.text.length === 0) {
-      return null;
-    }
-    return parsed.text;
-  } catch {
-    return null;
-  }
-}
-
 function replaceValue(detail: string, value: string): string {
   return value.length > 0 ? detail.split(value).join(REDACTED) : detail;
-}
-
-function sensitiveVariants(value: string): string[] {
-  return [...new Set([value, encodeURIComponent(value), encodeURI(value)])].filter(Boolean);
-}
-
-function orderedSensitiveVariants(sensitiveValues: Iterable<string>): string[] {
-  const variants = new Set<string>();
-  for (const value of sensitiveValues) {
-    if (!value) continue;
-    for (const variant of sensitiveVariants(value)) variants.add(variant);
-  }
-  return [...variants].sort((a, b) => b.length - a.length);
 }
 
 export function redactUrl(
@@ -86,12 +65,59 @@ export function redactKnownValues(
   text: string,
   sensitiveValues: Iterable<string>,
 ): string {
+  const trimmed = text.trim();
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return JSON.stringify(redactJsonValue(parsed, sensitiveValues));
+    } catch {
+      // Plain text that only resembles JSON falls through to token redaction.
+    }
+  }
   let redacted = text;
   const variants = orderedSensitiveVariants(sensitiveValues);
   for (const variant of variants) {
     redacted = replaceValue(redacted, variant);
   }
+  redacted = redactHighConfidenceSecrets(redacted);
   return redacted.replace(/https?:\/\/[^\s"'<>]+/g, (url) => redactUrl(url));
+}
+
+export function containsSensitiveData(
+  text: string,
+  sensitiveValues: Iterable<string>,
+): boolean {
+  return redactKnownValues(text, sensitiveValues) !== text;
+}
+
+export function redactJsonValue(
+  value: unknown,
+  sensitiveValues: Iterable<string>,
+  parentKey = "",
+): unknown {
+  if (isSensitiveKeyName(parentKey)) return REDACTED;
+  if (typeof value === "string") {
+    return redactKnownValues(value, sensitiveValues);
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) =>
+      redactJsonValue(entry, sensitiveValues, parentKey),
+    );
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value).map(([key, entry]) => [
+      redactKnownValues(key, sensitiveValues),
+      redactJsonValue(entry, sensitiveValues, key),
+    ] as const);
+    if (new Set(entries.map(([key]) => key)).size !== entries.length) {
+      throw new Error("Credential redaction would create duplicate JSON keys");
+    }
+    return Object.fromEntries(entries);
+  }
+  return value;
 }
 
 export function sensitiveConfigValues(config: EvalConfig): string[] {

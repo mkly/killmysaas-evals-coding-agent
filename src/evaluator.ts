@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  enforceOwnerOnlyFile,
+  hardenArtifactTree,
+  inspectArtifactTree,
   prepareRunDir,
   writeOwnerOnlyFile,
 } from "./artifacts.js";
@@ -164,12 +165,20 @@ function isFingerprint(value: unknown): value is EvaluatorFingerprint {
 function readManifest(runDir: string): Record<string, unknown> {
   const manifestPath = path.join(runDir, MANIFEST_FILE);
   if (!fs.existsSync(manifestPath)) return {};
-  enforceOwnerOnlyFile(manifestPath);
   const parsed: unknown = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(`${manifestPath} must contain a JSON object`);
   }
   return { ...parsed };
+}
+
+export function readPinnedEvaluator(runDir: string): EvaluatorFingerprint {
+  inspectArtifactTree(runDir);
+  const manifest = readManifest(runDir);
+  if (!isFingerprint(manifest.evaluator)) {
+    throw new Error(`Run ${runDir} is not pinned to an evaluator tree.`);
+  }
+  return manifest.evaluator;
 }
 
 export function pinEvaluatorTree(
@@ -204,10 +213,11 @@ export function pinEvaluatorTree(
 
 export function assertPinnedEvaluatorTree(
   runDir: string,
-  operation: "score" | "rescore" | "finalize" | "resume",
+  operation: "score" | "rescore" | "finalize" | "resume" | "judge-brief",
   current?: EvaluatorFingerprint,
+  options: { readonly harden?: boolean } = {},
 ): EvaluatorFingerprint {
-  prepareRunDir(runDir);
+  inspectArtifactTree(runDir);
   const manifest = readManifest(runDir);
   if (!isFingerprint(manifest.evaluator)) {
     throw new Error(
@@ -221,6 +231,7 @@ export function assertPinnedEvaluatorTree(
     expected.sha === observed.sha &&
     expected.dirty === observed.dirty
   ) {
+    if (options.harden !== false) hardenArtifactTree(runDir);
     return expected;
   }
 

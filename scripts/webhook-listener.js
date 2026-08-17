@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 
 const LOG_FILE = process.env.SBEK_WEBHOOK_LOG_FILE || '/tmp/sbek-magic-links.json';
+const PORT = Number(process.env.SBEK_WEBHOOK_PORT || 9999);
 
 function writePrivate(file, data) {
   const fd = fs.openSync(
@@ -48,7 +49,7 @@ const server = http.createServer((req, res) => {
           timestamp: new Date().toISOString()
         });
         writePrivate(LOG_FILE, JSON.stringify(logs, null, 2));
-        console.log('[Webhook Listener] Saved link for:', data.to, '->', link);
+        console.log('[Webhook Listener] Saved one magic link.');
       } catch (e) {
         console.error('[Webhook Listener] Error parsing request:', e);
       }
@@ -61,6 +62,8 @@ const server = http.createServer((req, res) => {
   }
 });
 
-server.listen(9999, '0.0.0.0', () => {
-  console.log('[Webhook Listener] Running on http://localhost:9999');
+server.listen(PORT, '127.0.0.1', () => {
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : PORT;
+  console.log(`[Webhook Listener] Running on http://localhost:${port}`);
 });

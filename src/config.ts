@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { enforceOwnerOnlyFile, prepareRunDir } from "./artifacts.js";
+import {
+  assertNoSymlinkComponents,
+  OWNER_ONLY_FILE_MODE,
+  prepareRunDir,
+} from "./artifacts.js";
 import type { EvalConfig } from "./types.js";
 
 export const KIT_VERSION = "0.1.0";
@@ -51,9 +55,22 @@ export function parseArgs(argv: string[]): CliArgs {
 export function loadConfig(args: CliArgs): EvalConfig {
   let fileConfig: Partial<EvalConfig> = {};
   const configPath = typeof args.flags.config === "string" ? args.flags.config : "evalconfig.json";
-  if (fs.existsSync(configPath)) {
-    enforceOwnerOnlyFile(configPath);
-    fileConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  if (fs.lstatSync(configPath, { throwIfNoEntry: false })) {
+    const absoluteConfigPath = path.resolve(configPath);
+    assertNoSymlinkComponents(absoluteConfigPath);
+    const fd = fs.openSync(
+      absoluteConfigPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+    );
+    try {
+      if (!fs.fstatSync(fd).isFile()) {
+        throw new Error(`Config path is not a regular file: ${configPath}`);
+      }
+      fs.fchmodSync(fd, OWNER_ONLY_FILE_MODE);
+      fileConfig = JSON.parse(fs.readFileSync(fd, "utf8"));
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   const url = typeof args.flags.url === "string" ? args.flags.url : fileConfig.url;

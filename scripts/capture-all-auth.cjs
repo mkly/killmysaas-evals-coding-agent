@@ -2,6 +2,8 @@ const { chromium } = require('playwright');
 const fs = require('fs');
 const { randomUUID } = require('node:crypto');
 const http = require('http');
+const LOG_FILE = process.env.SBEK_WEBHOOK_LOG_FILE || '/tmp/sbek-magic-links.json';
+const WAIT_MS = Number(process.env.SBEK_CAPTURE_WAIT_MS || 1500);
 
 const PERSONAS = [
   { name: 'organizer', email: 'sbek-organizer@example.com' },
@@ -31,7 +33,7 @@ async function requestMagicLink(email) {
 
 function getLatestLinkFor(email) {
   try {
-    const logs = JSON.parse(fs.readFileSync('/tmp/sbek-magic-links.json', 'utf8') || '[]');
+    const logs = JSON.parse(fs.readFileSync(LOG_FILE, 'utf8') || '[]');
     const matching = logs.filter(l => l.to === email && l.link);
     if (matching.length === 0) return null;
     let rawLink = matching[matching.length - 1].link;
@@ -57,7 +59,7 @@ async function capture() {
   for (const persona of PERSONAS) {
     console.log(`\n--- Capturing session for ${persona.name} (${persona.email}) ---`);
     await requestMagicLink(persona.email);
-    await new Promise(r => setTimeout(r, 1500));
+    await new Promise(r => setTimeout(r, WAIT_MS));
 
     const link = getLatestLinkFor(persona.email);
     if (!link) {
@@ -65,14 +67,14 @@ async function capture() {
       continue;
     }
 
-    console.log(`Opening magic link for ${persona.name}: ${link}`);
+        console.log(`Opening received magic link for ${persona.name}.`);
     const context = await browser.newContext();
     const page = await context.newPage();
     
     await page.goto(link, { waitUntil: 'networkidle' });
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(WAIT_MS);
     
-    console.log(`Final URL for ${persona.name}: ${page.url()}`);
+        console.log(`Session capture completed for ${persona.name}.`);
     const outPath = `.auth/localhost_3000.${persona.name}.json`;
     const existing = fs.lstatSync(outPath, { throwIfNoEntry: false });
     if (existing?.isSymbolicLink()) throw new Error(`Refusing auth-state symlink: ${outPath}`);

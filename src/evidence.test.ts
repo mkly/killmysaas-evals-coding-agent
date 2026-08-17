@@ -57,15 +57,16 @@ test("screenshot selection rejects traversal and symlink escape", () => {
 
 test("loading legacy evidence rewrites known secrets out of the run bundle", () => {
   // Given
-  const secret = "legacy-password-marker";
+  const secret = "a b/c";
+  const encodedSecret = "a+b%2fc";
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-legacy-evidence-"));
   const scenarioDir = path.join(runDir, "SAFE-S1");
   fs.mkdirSync(scenarioDir);
   const screenshotDir = path.join(scenarioDir, "screenshots");
   fs.mkdirSync(screenshotDir);
-  const legacyScreenshot = path.join(screenshotDir, `${secret}.jpg`);
+  const legacyScreenshot = path.join(screenshotDir, `${encodedSecret}.jpg`);
   fs.writeFileSync(legacyScreenshot, "legacy screenshot");
-  const evidence = evidenceWith(`screenshots/${secret}.jpg`);
+  const evidence = evidenceWith(`screenshots/${encodedSecret}.jpg`);
   evidence.summary = `Legacy summary repeated ${secret}.`;
   evidence.transcript = [
     {
@@ -101,6 +102,7 @@ test("loading legacy evidence rewrites known secrets out of the run bundle", () 
 
     // Then
     assert.equal(JSON.stringify(loaded).includes(secret), false);
+    assert.equal(JSON.stringify(loaded).includes(encodedSecret), false);
     assert.equal(persisted.includes(secret), false);
     assert.match(persisted, /\[REDACTED\]/);
     assert.equal(fs.statSync(evidencePath).mode & 0o777, 0o600);
@@ -119,6 +121,9 @@ test("API-area judgements persist owner-only without known secrets", () => {
   // Given
   const secret = "judge-secret-marker";
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-api-judgement-"));
+  const screenshot = path.join(runDir, "INT-S1", "screenshots", "proof.jpg");
+  fs.mkdirSync(path.dirname(screenshot), { recursive: true });
+  fs.writeFileSync(screenshot, "proof");
 
   try {
     // When
@@ -132,7 +137,11 @@ test("API-area judgements persist owner-only without known secrets", () => {
             verdict: "pass",
             confidence: "high",
             reasoning: `Passed after using ${secret}.`,
-            evidence_refs: [`INT-S1/screenshots/${secret}.jpg`],
+            evidence_refs: [
+              "./INT-S1/screenshots/proof.jpg",
+              "obs: the persisted proof was visible",
+              "turn 4",
+            ],
           },
         ],
         defects: [],
@@ -146,8 +155,59 @@ test("API-area judgements persist owner-only without known secrets", () => {
     // Then
     assert.equal(JSON.stringify(judgement).includes(secret), false);
     assert.equal(persisted.includes(secret), false);
+    assert.deepEqual(judgement.items[0].evidence_refs, [
+      "INT-S1/screenshots/proof.jpg",
+      "obs: the persisted proof was visible",
+      "turn 4",
+    ]);
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   } finally {
     fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test("automatic evidence references reject unsafe or missing artifacts", () => {
+  // Given
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-judgement-ref-"));
+  const runDir = path.join(tempRoot, "run");
+  const screenshotDir = path.join(runDir, "SAFE-S1", "screenshots");
+  fs.mkdirSync(screenshotDir, { recursive: true });
+  const outside = path.join(tempRoot, "outside.jpg");
+  fs.writeFileSync(outside, "outside");
+  fs.symlinkSync(outside, path.join(screenshotDir, "link.jpg"));
+  const unsafeRefs = [
+    outside,
+    "../outside.jpg",
+    "SAFE-S1/screenshots/missing.jpg",
+    "SAFE-S1/screenshots/link.jpg",
+  ];
+
+  try {
+    for (const evidenceRef of unsafeRefs) {
+      assert.throws(
+        () =>
+          writeAreaJudgement(runDir, {
+            area: "safe",
+            items: [
+              {
+                id: "SAFE-01",
+                verdict: "pass",
+                confidence: "high",
+                reasoning: "Unsafe reference fixture.",
+                evidence_refs: [evidenceRef],
+              },
+            ],
+            defects: [],
+            area_notes: "Unsafe reference fixture.",
+          }),
+        /evidence reference/i,
+      );
+    }
+    assert.equal(
+      fs.existsSync(path.join(runDir, "judgements", "safe.json")),
+      false,
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

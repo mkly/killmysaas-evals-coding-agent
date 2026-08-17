@@ -136,11 +136,13 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
 
   const statePath = authStatePath(scenario.persona, cfg.url);
   const preAuthed = fs.existsSync(statePath);
+  const sensitiveValues = new Set(sensitiveConfigValues(cfg));
   const browser = new BrowserSession(
     evidenceDir,
     cfg.headless ?? true,
     new URL(cfg.url).origin,
     preAuthed ? statePath : undefined,
+    sensitiveValues,
   );
   await browser.start();
 
@@ -154,7 +156,7 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
     transcript: [],
     screenshots: [],
     observations: [],
-    sensitiveValues: new Set(sensitiveConfigValues(cfg)),
+    sensitiveValues,
     startedAt: new Date().toISOString(),
     turn: 0,
     loggedOutStreak: 0,
@@ -360,6 +362,7 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
         ? redactedFillResult()
         : clip(redactKnownValues(detail, s.sensitiveValues), 500),
   });
+  detail = redactKnownValues(detail, s.sensitiveValues);
 
   // Session-health guard. A pre-authenticated run that lands on a login wall
   // has lost its session (shared-domain cookies, idle timeout, an impersonation

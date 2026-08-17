@@ -226,7 +226,7 @@ test("duplicate manual references share one migrated private artifact", () => {
   }
 });
 
-test("manual migration validates every reference before moving artifacts", () => {
+test("unknown manual entries are ignored before evidence planning", () => {
   // Given
   const spec = autoPartialSpec();
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-manual-atomic-"));
@@ -253,13 +253,125 @@ test("manual migration validates every reference before moving artifacts", () =>
 
   try {
     // When / Then
+    const finalized = finalizeReport(runDir, [spec], ["atomic-secret"]);
+    assert.equal(finalized.manualPending, 0);
+    assert.equal(fs.existsSync(source), false);
+    assert.equal(
+      fs.readFileSync(manualPath, "utf8").includes("UNKNOWN-02"),
+      false,
+    );
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test("valid pending evidence failures leave the entire source run unchanged", () => {
+  // Given
+  const spec = autoPartialSpec();
+  spec.rubric.push({
+    id: "MAN-02",
+    criterion: "Second manual criterion.",
+    weight: 1,
+    type: "side-effect",
+    testability: "manual",
+    pass_criteria: "Second proof exists.",
+    manual_instructions: "Attach second proof.",
+  });
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-manual-valid-fail-"));
+  pinEvaluatorTree(runDir);
+  const proofDir = path.join(runDir, "manual");
+  fs.mkdirSync(proofDir);
+  const source = path.join(proofDir, "atomic-secret-proof.txt");
+  fs.writeFileSync(source, "verified\n");
+  const reportPath = path.join(runDir, "report.json");
+  fs.writeFileSync(reportPath, JSON.stringify(reportFor(spec), null, 2));
+  const manualPath = path.join(runDir, "manual-results.json");
+  const originalManual = JSON.stringify({
+    "MAN-01": {
+      verdict: "pass",
+      notes: "Valid first entry.",
+      evidence_refs: ["manual/atomic-secret-proof.txt"],
+    },
+    "MAN-02": {
+      verdict: "pass",
+      notes: "Missing second proof.",
+      evidence_refs: ["manual/missing-proof.txt"],
+    },
+  });
+  fs.writeFileSync(manualPath, originalManual);
+  const originalReport = fs.readFileSync(reportPath, "utf8");
+
+  try {
+    // When / Then
     assert.throws(
       () => finalizeReport(runDir, [spec], ["atomic-secret"]),
-      /UNKNOWN-02 evidence path "manual\/missing-proof\.txt" does not exist/i,
+      /MAN-02 evidence path "manual\/missing-proof\.txt" does not exist/i,
     );
     assert.equal(fs.existsSync(source), true);
     assert.equal(fs.existsSync(path.join(runDir, "manual-evidence")), false);
     assert.equal(fs.readFileSync(manualPath, "utf8"), originalManual);
+    assert.equal(fs.readFileSync(reportPath, "utf8"), originalReport);
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test("late report failure rolls back staged evidence and manual results", () => {
+  // Given
+  const spec = autoPartialSpec();
+  spec.scenarios.push({
+    id: "MAN-S1",
+    name: "Late failure fixture",
+    persona: "organizer",
+    steps: "Load persisted evidence.",
+  });
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbek-finalize-rollback-"));
+  pinEvaluatorTree(runDir);
+  const proofDir = path.join(runDir, "manual");
+  fs.mkdirSync(proofDir);
+  const source = path.join(proofDir, "rollback-secret-proof.txt");
+  fs.writeFileSync(source, "verified\n");
+  const report = reportFor(spec);
+  const scenarioDir = path.join(runDir, "MAN-S1");
+  fs.mkdirSync(scenarioDir);
+  const evidencePath = path.join(scenarioDir, "evidence.json");
+  const originalEvidence = JSON.stringify({
+    scenarioId: "MAN-S1",
+    scenarioName: "Injected late failure",
+    outcome: "completed",
+    summary: "Late validation fixture.",
+    observations: [],
+    transcript: [],
+    screenshots: [],
+    startedAt: "2026-08-16T00:00:00.000Z",
+    finishedAt: "2026-08-16T00:01:00.000Z",
+    turns: '<img src=x onerror="globalThis.compromised=true">',
+  });
+  fs.writeFileSync(evidencePath, originalEvidence);
+  const reportPath = path.join(runDir, "report.json");
+  const originalReport = JSON.stringify(report, null, 2);
+  fs.writeFileSync(reportPath, originalReport);
+  const manualPath = path.join(runDir, "manual-results.json");
+  const originalManual = JSON.stringify({
+    "MAN-01": {
+      verdict: "pass",
+      notes: "Valid proof before late failure.",
+      evidence_refs: ["manual/rollback-secret-proof.txt"],
+    },
+  });
+  fs.writeFileSync(manualPath, originalManual);
+
+  try {
+    // When / Then
+    assert.throws(
+      () => finalizeReport(runDir, [spec], ["rollback-secret"]),
+      /turns must be a finite number/i,
+    );
+    assert.equal(fs.existsSync(source), true);
+    assert.equal(fs.existsSync(path.join(runDir, "manual-evidence")), false);
+    assert.equal(fs.readFileSync(manualPath, "utf8"), originalManual);
+    assert.equal(fs.readFileSync(reportPath, "utf8"), originalReport);
+    assert.equal(fs.readFileSync(evidencePath, "utf8"), originalEvidence);
   } finally {
     fs.rmSync(runDir, { recursive: true, force: true });
   }

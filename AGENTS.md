@@ -160,12 +160,30 @@ visibility) go to `manual-checklist.md`; a human fills `manual-results.json`,
 then `pnpm run sbek -- finalize --run runs/<stamp>` folds them in.
 Each manual verdict replaces the whole criterion, and supporting files belong in
 `evidence_refs` as run-relative paths. Missing, escaping, or out-of-run paths are
-rejected.
+rejected. Unknown/already-finalized entries are ignored before evidence planning.
+Finalization validates the complete operation in a private `0700` staging tree,
+checks source evidence with no-follow inode identity, then atomically swaps the
+run; failure leaves the source tree unchanged. Node has no fd-relative rename,
+so the residual same-user TOCTOU boundary exists only inside that private staging
+tree.
 
 `manifest.json` pins the evaluator revision/tree used by the run. `rescore` and
 `finalize` refuse evaluator drift and write `evaluator-drift.json`; make
 operator corrections in the persisted area judgement file rather than editing a
 computed score into `report.json`.
+
+`judge-brief` performs the same provenance check before reading or rewriting
+evidence. To remediate a legacy run under drift without changing its judgement
+or score, use `pnpm run sbek -- sanitize --run runs/<stamp> --config
+evalconfig.json`. Sanitation creates an owner-only raw backup and audit receipt,
+redacts persisted evidence/judgements/manual results and encoded/token patterns,
+validates run-relative automatic evidence paths, recursively applies `0700/0600`
+modes, and never repins or rescores.
+
+Browser/MCP output is redacted before it reaches the driving model. Screenshot
+capture must refuse password/token controls, credential-bearing URLs, visible
+known values, and bearer/JWT/API-key patterns rather than preserving raw auth
+screens or echoed credentials.
 
 ## Repo orientation
 

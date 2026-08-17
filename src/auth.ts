@@ -18,6 +18,25 @@ import type { EvalConfig } from "./types.js";
  * written under .auth/ which is gitignored.
  */
 export const AUTH_DIR = ".auth";
+export const AUTH_PERSONAS: readonly string[] = [
+  "attendee",
+  "organizer",
+  "reviewer",
+  "speaker",
+  "speaker2",
+];
+
+export function requireAuthPersona(persona: string): string {
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(persona)) {
+    throw new Error(`Unsafe persona token: ${persona}`);
+  }
+  if (!AUTH_PERSONAS.includes(persona)) {
+    throw new Error(
+      `Unknown persona "${persona}". Allowed: ${AUTH_PERSONAS.join(", ")}`,
+    );
+  }
+  return persona;
+}
 
 export function prepareAuthDirectory(
   authDir = AUTH_DIR,
@@ -37,8 +56,9 @@ export function prepareAuthDirectory(
 
 export function authStatePath(persona: string, targetUrl: string): string {
   // Scope by origin so states from different submissions never collide.
+  const safePersona = requireAuthPersona(persona);
   const host = new URL(targetUrl).host.replace(/[^a-z0-9.-]/gi, "_");
-  return path.join(AUTH_DIR, `${host}.${persona}.json`);
+  return path.join(AUTH_DIR, `${host}.${safePersona}.json`);
 }
 
 export function hasAuthState(persona: string, targetUrl: string): boolean {
@@ -58,6 +78,7 @@ export async function captureAuth(
    */
   autoClick?: string,
 ): Promise<string> {
+  requireAuthPersona(persona);
   prepareAuthDirectory();
   const target = authStatePath(persona, config.url);
   const session = new BrowserSession(
@@ -98,11 +119,10 @@ export async function captureAuth(
     console.log(`  Matched control: ${matches[0].slice(0, 100)}`);
     await session.click(ref);
     await session.wait(3000);
-    const after = session.page.url();
     await session.saveStorageState(target);
     await session.stop();
     fs.rmSync(path.join(AUTH_DIR, "_scratch"), { recursive: true, force: true });
-    console.log(`  Clicked "${autoClick}" -> ${after}`);
+    console.log(`  Clicked "${autoClick}" and captured the session.`);
     console.log(`  Saved session for "${persona}" to ${target}`);
     return target;
   }
@@ -119,12 +139,11 @@ export async function captureAuth(
   await rl.question("  Press Enter once you are signed in and can see the logged-in app... ");
   rl.close();
 
-  const finalUrl = session.page.url();
   await session.saveStorageState(target);
   await session.stop();
   fs.rmSync(path.join(AUTH_DIR, "_scratch"), { recursive: true, force: true });
 
-  console.log(`\n  Saved session for "${persona}" to ${target} (last page: ${finalUrl})`);
+  console.log(`\n  Saved session for "${persona}" to ${target}.`);
   console.log(`  Scenarios with persona "${persona}" will now start already signed in.`);
   return target;
 }

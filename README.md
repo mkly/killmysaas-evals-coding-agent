@@ -115,9 +115,17 @@ Some rubric items can't be auto-verified (acceptance emails actually arriving, c
 pnpm run finalize -- --run runs/<timestamp>
 ```
 
-Each manual verdict replaces the whole rubric criterion; it is not additive to an automatic partial verdict. Finalization rejects missing, escaping, or out-of-run evidence paths. Items the agent was *blocked* from reaching (`cannot_judge`) also route to this queue, so a submission is never penalized for harness failures.
+Each manual verdict replaces the whole rubric criterion; it is not additive to an automatic partial verdict. Finalization filters unknown/already-finalized entries before planning evidence, validates every pending entry, then commits evidence moves, manual results, and both reports through a private staging tree and atomic directory swap. Missing, escaping, symlinked, or out-of-run paths are rejected; no-follow inode checks immediately precede evidence moves. Node has no fd-relative rename, so the remaining same-user TOCTOU boundary is contained inside that `0700` staging tree and any failure discards the staging copy without partially changing the source run. Items the agent was *blocked* from reaching (`cannot_judge`) also route to this queue, so a submission is never penalized for harness failures.
 
 `pnpm run sbek -- rescore --run <dir>` rebuilds `report.html`/`report.json` from the run's stored evidence and judgement files with **no API calls**. It is deterministic only while the current evaluator tree matches the fingerprint pinned in `manifest.json`; source/spec changes write `evaluator-drift.json` and stop instead of silently changing the score. Use the persisted judgement file for operator corrections to already-finalized criteria, then re-run `finalize` to apply pending manual verdicts.
+
+Privacy/mode remediation is deliberately separate from scoring provenance:
+
+```bash
+pnpm run sbek -- sanitize --run runs/<timestamp> --config evalconfig.json
+```
+
+`sanitize` works on a private disposable staging copy, recursively redacts configured values, sensitive keys, bearer/JWT/API-key patterns, encoded variants, judgement/manual values, evidence refs, and text artifacts; validates automatic citations; and enforces `0700` directories plus `0600` files. It never rescored or repins the run. Before installing the sanitized tree it creates an owner-only raw backup outside the run and writes `sanitation-receipt.json` with source/current provenance, content digests, semantic digests, and hardening counts. Unexpected path, binary, semantic, or provenance mutation aborts before the source run is swapped.
 
 ## Running it from inside Claude Code / Codex
 
@@ -147,7 +155,7 @@ The workflow ships as two agent skills in `.agents/skills/` — `sbek-browse` (g
 
 The MCP server is `npx --no-install tsx src/mcp.ts` over stdio, run with this repo as the working directory; `.mcp.json` has it in the standard format.
 
-The MCP server enforces the same guardrails as the API path — off-origin navigation is refused, screenshots are captured automatically on every URL change, and a pre-authenticated scenario that hits a login wall twice is halted as `blocked` rather than reporting real features as missing.
+The MCP server enforces the same guardrails as the API path — off-origin navigation is refused, every tool result is recursively redacted before it reaches the driving model/client, and a pre-authenticated scenario that hits a login wall twice is halted as `blocked` rather than reporting real features as missing. Screenshot capture refuses password/token controls, known credentials in visible text/input values/URLs, and high-confidence bearer/JWT/API-key material; automatic evidence capture is therefore best-effort rather than allowed to preserve an auth screen or echoed secret.
 
 ## Useful flags
 

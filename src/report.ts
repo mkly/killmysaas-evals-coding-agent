@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
   enforceOwnerOnlyFile,
   ensureOwnerOnlyDir,
+  hardenArtifactTree,
   replaceOwnerOnlyFileSync,
+  resolveContainedRunFile,
   writeOwnerOnlyFile,
 } from "./artifacts.js";
 import { assertPinnedEvaluatorTree } from "./evaluator.js";
@@ -41,6 +44,28 @@ function verdictPoints(verdict: Verdict): number | null {
     throw new Error(`Unsupported persisted verdict: ${String(verdict)}`);
   }
   return VERDICT_POINTS[verdict];
+}
+
+function reportableCoveragePct(
+  spec: Spec,
+  judgeable: number,
+  pendingManual: readonly string[],
+  items: readonly JudgedItem[],
+): number {
+  const pending = new Set(pendingManual);
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const pendingAutoPartialWeight = spec.rubric.reduce((sum, rubric) => {
+    if (rubric.testability !== "auto-partial" || !pending.has(rubric.id)) {
+      return sum;
+    }
+    const item = byId.get(rubric.id);
+    return item && item.verdict !== "cannot_judge" ? sum + rubric.weight : sum;
+  }, 0);
+  const reportableJudgeable = Math.max(0, judgeable - pendingAutoPartialWeight);
+  const totalWeight = spec.rubric.reduce((sum, rubric) => sum + rubric.weight, 0);
+  return totalWeight > 0
+    ? Math.round((reportableJudgeable / totalWeight) * 1000) / 10
+    : 0;
 }
 
 /** Accumulates earned/judgeable/total weight for one slice, then finalises it. */
@@ -129,6 +154,12 @@ export function scoreArea(
   const pct = judgeable > 0 ? Math.round((earned / judgeable) * 1000) / 10 : null;
   const coveragePct =
     totalWeight > 0 ? Math.round((judgeable / totalWeight) * 1000) / 10 : 0;
+  const reportableCoverage = reportableCoveragePct(
+    spec,
+    judgeable,
+    pendingManual,
+    items,
+  );
   return {
     area: spec.area,
     title: spec.title,
@@ -140,9 +171,10 @@ export function scoreArea(
     byType: sliceByType(spec, items),
     pct,
     coveragePct,
+    reportableCoveragePct: reportableCoverage,
     coverageWarning:
-      coveragePct < 100
-        ? `Incomplete evidence: ${coveragePct}% of rubric weight judged; the ${pct === null ? "n/a" : `${pct}%`} area score is provisional.`
+      reportableCoverage < 100
+        ? `Incomplete reportability: ${reportableCoverage}% complete after pending manual halves (${coveragePct}% evidence coverage); the ${pct === null ? "n/a" : `${pct}%`} area score is provisional.`
         : null,
     pendingManual,
     items,
@@ -210,6 +242,22 @@ export function buildReport(opts: {
   const { targetUrl, startedAt, models, areas } = opts;
   const required = areas.filter((a) => !a.optional);
   const { pct: overallPct, coveragePct: coverage } = aggregate(required);
+  const requiredAreaWeight = required.reduce(
+    (sum, area) => sum + area.areaWeight,
+    0,
+  );
+  const reportableCoverage =
+    requiredAreaWeight > 0
+      ? Math.round(
+          (required.reduce(
+            (sum, area) =>
+              sum + area.reportableCoveragePct * area.areaWeight,
+            0,
+          ) /
+            requiredAreaWeight) *
+            10,
+        ) / 10
+      : 0;
   return {
     targetUrl: redactUrl(targetUrl),
     startedAt,
@@ -219,9 +267,10 @@ export function buildReport(opts: {
     areas,
     overallPct,
     overallCoveragePct: coverage,
+    overallReportableCoveragePct: reportableCoverage,
     coverageWarning:
-      coverage < 100
-        ? `Incomplete evidence: ${coverage}% of rubric weight judged; the ${overallPct === null ? "n/a" : `${overallPct}%`} overall score is provisional.`
+      reportableCoverage < 100
+        ? `Incomplete reportability: ${reportableCoverage}% of rubric weight is complete after pending manual halves (${coverage}% evidence coverage); the ${overallPct === null ? "n/a" : `${overallPct}%`} overall score is provisional.`
         : null,
     byType: poolByType(required),
     scoreWithheld: coverage < MIN_COVERAGE_PCT,
@@ -261,6 +310,8 @@ interface ManualEvidenceMove {
   source: string;
   destination: string;
   safeRef: string;
+  sourceDevice: number;
+  sourceInode: number;
 }
 
 interface ManualEvidencePlan {
@@ -273,7 +324,6 @@ function planManualEvidence(
   manual: Record<string, ManualResult>,
   sensitiveValues: Iterable<string>,
 ): ManualEvidencePlan {
-  const realRunDir = fs.realpathSync(runDir);
   const evidenceDir = path.join(runDir, "manual-evidence");
   const plannedBySource = new Map<string, ManualEvidenceMove>();
   const reservedDestinations = new Set<string>();
@@ -282,44 +332,20 @@ function planManualEvidence(
 
   for (const [rubricId, entry] of Object.entries(manual)) {
     refsByRubric[rubricId] = (entry.evidence_refs ?? []).map((ref, index) => {
-      if (path.isAbsolute(ref)) {
-        throw new Error(
-          `manual-results.json: ${rubricId} evidence path "${ref}" must be relative`,
-        );
-      }
-      const absolute = path.resolve(runDir, ref);
-      const relative = path.relative(runDir, absolute);
-      if (relative === ".." || relative.startsWith(`..${path.sep}`)) {
-        throw new Error(
-          `manual-results.json: ${rubricId} evidence path "${ref}" escapes the run directory`,
-        );
-      }
-      if (!fs.existsSync(absolute)) {
-        throw new Error(
-          `manual-results.json: ${rubricId} evidence path "${ref}" does not exist`,
-        );
-      }
-      const realArtifact = fs.realpathSync(absolute);
-      const realRelative = path.relative(realRunDir, realArtifact);
-      if (realRelative === ".." || realRelative.startsWith(`..${path.sep}`)) {
-        throw new Error(
-          `manual-results.json: ${rubricId} evidence path "${ref}" resolves outside the run directory`,
-        );
-      }
-      if (!fs.statSync(realArtifact).isFile()) {
-        throw new Error(
-          `manual-results.json: ${rubricId} evidence path "${ref}" is not a file`,
-        );
-      }
-      const normalized = relative.split(path.sep).join("/");
+      const resolved = resolveContainedRunFile(
+        runDir,
+        ref,
+        `manual-results.json: ${rubricId} evidence path`,
+      );
+      const normalized = resolved.relativePath;
       if (redactKnownValues(normalized, sensitiveValues) === normalized) {
         return normalized;
       }
-      const existing = plannedBySource.get(realArtifact);
+      const existing = plannedBySource.get(resolved.absolutePath);
       if (existing) return existing.safeRef;
       const safeRubricId =
         rubricId.replace(/[^a-z0-9-]+/gi, "-").toLowerCase() || "manual";
-      const extension = path.extname(realArtifact);
+      const extension = path.extname(resolved.absolutePath);
       let suffix = index + 1;
       let destination = path.join(
         evidenceDir,
@@ -336,11 +362,13 @@ function planManualEvidence(
         );
       }
       const move = {
-        source: realArtifact,
+        source: resolved.absolutePath,
         destination,
         safeRef: path.relative(runDir, destination).split(path.sep).join("/"),
+        sourceDevice: fs.statSync(resolved.absolutePath).dev,
+        sourceInode: fs.statSync(resolved.absolutePath).ino,
       };
-      plannedBySource.set(realArtifact, move);
+      plannedBySource.set(resolved.absolutePath, move);
       reservedDestinations.add(destination);
       moves.push(move);
       return move.safeRef;
@@ -361,6 +389,29 @@ function commitManualEvidencePlan(
       ensureOwnerOnlyDir(path.join(runDir, "manual-evidence"));
     }
     for (const move of plan.moves) {
+      const fd = fs.openSync(
+        move.source,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+      );
+      try {
+        const current = fs.fstatSync(fd);
+        if (
+          !current.isFile() ||
+          current.dev !== move.sourceDevice ||
+          current.ino !== move.sourceInode
+        ) {
+          throw new Error(
+            `Manual evidence changed after validation: ${move.source}`,
+          );
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      // Node exposes no fd-relative rename. The private 0700 staging root
+      // prevents cross-user replacement between this no-follow check and
+      // rename; a malicious same-user process remains the documented TOCTOU
+      // boundary and causes final verification/rollback rather than partial
+      // source-run mutation.
       fs.renameSync(move.source, move.destination);
       applied.push(move);
       enforceOwnerOnlyFile(move.destination);
@@ -379,7 +430,58 @@ function commitManualEvidencePlan(
   for (const move of plan.moves) removeEmptyParents(move.source, realRunDir);
 }
 
-export function writeManualChecklist(runDir: string, specs: Spec[], report: RunReport): void {
+function commitSanitizedManualResults(
+  runDir: string,
+  manual: Record<string, ManualResult>,
+  sensitiveValues: Iterable<string>,
+): Record<string, ManualResult> {
+  const manualPlan = planManualEvidence(runDir, manual, sensitiveValues);
+  const redacted: Record<string, ManualResult> = Object.fromEntries(
+    Object.entries(manual).map(([rubricId, entry]) => [
+      rubricId,
+      {
+        ...entry,
+        ...(entry.notes
+          ? { notes: redactKnownValues(entry.notes, sensitiveValues) }
+          : {}),
+        evidence_refs: manualPlan.refsByRubric[rubricId] ?? [],
+      },
+    ]),
+  );
+  commitManualEvidencePlan(
+    runDir,
+    path.join(runDir, "manual-results.json"),
+    redacted,
+    manualPlan,
+  );
+  return redacted;
+}
+
+export function sanitizeManualResultsFile(
+  runDir: string,
+  sensitiveValues: Iterable<string>,
+): Record<string, ManualResult> | null {
+  const manualPath = path.join(runDir, "manual-results.json");
+  if (!fs.existsSync(manualPath)) return null;
+  const parsed = ManualResultsSchema.safeParse(
+    JSON.parse(fs.readFileSync(manualPath, "utf8")),
+  );
+  if (!parsed.success) {
+    throw new Error(
+      `${manualPath} does not match the manual-results schema:\n${parsed.error.issues
+        .map((issue) => `  ${issue.path.join(".")}: ${issue.message}`)
+        .join("\n")}`,
+    );
+  }
+  return commitSanitizedManualResults(runDir, parsed.data, sensitiveValues);
+}
+
+export function writeManualChecklist(
+  runDir: string,
+  specs: Spec[],
+  report: RunReport,
+  sensitiveValues: Iterable<string> = [],
+): void {
   const lines: string[] = [
     `# Manual verification checklist`,
     ``,
@@ -458,16 +560,25 @@ export function writeManualChecklist(runDir: string, specs: Spec[], report: RunR
     }
     existing = parsed.data;
   }
-  writeOwnerOnlyFile(resultsPath, JSON.stringify({ ...template, ...existing }, null, 2));
+  const pendingExisting = Object.fromEntries(
+    Object.entries(existing).filter(([rubricId]) =>
+      Object.hasOwn(template, rubricId),
+    ),
+  );
+  commitSanitizedManualResults(
+    runDir,
+    { ...template, ...pendingExisting },
+    sensitiveValues,
+  );
 }
 
 /** Merge human manual-results.json verdicts into the report and rescore. */
-export function finalizeReport(
+function finalizeRunContents(
   runDir: string,
   specs: Spec[],
-  sensitiveValues: Iterable<string> = [],
+  sensitiveValues: Iterable<string>,
+  evaluator: EvaluatorFingerprint,
 ): RunReport {
-  const evaluator = assertPinnedEvaluatorTree(runDir, "finalize");
   const report: RunReport = JSON.parse(
     fs.readFileSync(path.join(runDir, "report.json"), "utf8"),
   );
@@ -510,33 +621,25 @@ export function finalizeReport(
         .join("\n")}`,
     );
   }
-  const manualPlan = planManualEvidence(
-    runDir,
-    parsedManual.data,
-    sensitiveValues,
-  );
-  const manual: Record<string, ManualResult> = Object.fromEntries(
-    Object.entries(parsedManual.data).map(([rubricId, entry]) => [
-      rubricId,
-      {
-        ...entry,
-        ...(entry.notes
-          ? { notes: redactKnownValues(entry.notes, sensitiveValues) }
-          : {}),
-        evidence_refs: manualPlan.refsByRubric[rubricId] ?? [],
-      },
-    ]),
-  );
-  commitManualEvidencePlan(runDir, manualPath, manual, manualPlan);
-
   const pendingEverywhere = new Set(report.areas.flatMap((a) => a.pendingManual));
-  for (const key of Object.keys(manual)) {
-    if (!pendingEverywhere.has(key)) {
+  const validRubricIds = new Set(
+    specs.flatMap((spec) => spec.rubric.map((rubric) => rubric.id)),
+  );
+  const applicableManual: Record<string, ManualResult> = {};
+  for (const [key, entry] of Object.entries(parsedManual.data)) {
+    if (!pendingEverywhere.has(key) || !validRubricIds.has(key)) {
       console.warn(
         `manual-results.json entry "${key}" is not pending (already finalized, or unknown id) — ignored. Update the area's judgement file and run rescore to correct an already-finalized verdict.`,
       );
+      continue;
     }
+    applicableManual[key] = entry;
   }
+  const manual = commitSanitizedManualResults(
+    runDir,
+    applicableManual,
+    sensitiveValues,
+  );
 
   for (const area of report.areas) {
     const spec = specs.find((s) => s.area === area.area);
@@ -591,9 +694,15 @@ export function finalizeReport(
     area.pct = area.judgeable > 0 ? Math.round((area.earned / area.judgeable) * 1000) / 10 : null;
     area.coveragePct =
       area.totalWeight > 0 ? Math.round((area.judgeable / area.totalWeight) * 1000) / 10 : 0;
+    area.reportableCoveragePct = reportableCoveragePct(
+      spec,
+      area.judgeable,
+      area.pendingManual,
+      area.items,
+    );
     area.coverageWarning =
-      area.coveragePct < 100
-        ? `Incomplete evidence: ${area.coveragePct}% of rubric weight judged; the ${area.pct === null ? "n/a" : `${area.pct}%`} area score is provisional.`
+      area.reportableCoveragePct < 100
+        ? `Incomplete reportability: ${area.reportableCoveragePct}% complete after pending manual halves (${area.coveragePct}% evidence coverage); the ${area.pct === null ? "n/a" : `${area.pct}%`} area score is provisional.`
         : null;
     area.byType = sliceByType(spec, area.items);
   }
@@ -602,9 +711,25 @@ export function finalizeReport(
   const agg = aggregate(required);
   report.overallPct = agg.pct;
   report.overallCoveragePct = agg.coveragePct;
+  const requiredAreaWeight = required.reduce(
+    (sum, area) => sum + area.areaWeight,
+    0,
+  );
+  report.overallReportableCoveragePct =
+    requiredAreaWeight > 0
+      ? Math.round(
+          (required.reduce(
+            (sum, area) =>
+              sum + area.reportableCoveragePct * area.areaWeight,
+            0,
+          ) /
+            requiredAreaWeight) *
+            10,
+        ) / 10
+      : 0;
   report.coverageWarning =
-    report.overallCoveragePct < 100
-      ? `Incomplete evidence: ${report.overallCoveragePct}% of rubric weight judged; the ${report.overallPct === null ? "n/a" : `${report.overallPct}%`} overall score is provisional.`
+    report.overallReportableCoveragePct < 100
+      ? `Incomplete reportability: ${report.overallReportableCoveragePct}% of rubric weight is complete after pending manual halves (${report.overallCoveragePct}% evidence coverage); the ${report.overallPct === null ? "n/a" : `${report.overallPct}%`} overall score is provisional.`
       : null;
   report.byType = poolByType(required);
   report.scoreWithheld = report.overallCoveragePct < MIN_COVERAGE_PCT;
@@ -615,8 +740,72 @@ export function finalizeReport(
   writeOwnerOnlyFile(path.join(runDir, "report.json"), JSON.stringify(report, null, 2));
   writeHtmlReport(runDir, report);
   // Regenerate the checklist so it reflects only the still-pending items.
-  writeManualChecklist(runDir, specs, report);
+  writeManualChecklist(runDir, specs, report, sensitiveValues);
   return report;
+}
+
+function copyRunToPrivateStaging(runDir: string, stagingDir: string): void {
+  fs.mkdirSync(stagingDir, { mode: 0o700 });
+  fs.chmodSync(stagingDir, 0o700);
+  for (const child of fs.readdirSync(runDir)) {
+    fs.cpSync(path.join(runDir, child), path.join(stagingDir, child), {
+      recursive: true,
+      preserveTimestamps: true,
+    });
+  }
+}
+
+export function finalizeReport(
+  runDir: string,
+  specs: Spec[],
+  sensitiveValues: Iterable<string> = [],
+): RunReport {
+  const evaluator = assertPinnedEvaluatorTree(
+    runDir,
+    "finalize",
+    undefined,
+    { harden: false },
+  );
+  const transactionDir = path.join(
+    path.dirname(runDir),
+    `.finalize-${randomUUID()}`,
+  );
+  const stagingDir = path.join(transactionDir, "staging");
+  const originalHold = path.join(transactionDir, "original");
+  fs.mkdirSync(transactionDir, { mode: 0o700 });
+  fs.chmodSync(transactionDir, 0o700);
+  try {
+    copyRunToPrivateStaging(runDir, stagingDir);
+    const report = finalizeRunContents(
+      stagingDir,
+      specs,
+      sensitiveValues,
+      evaluator,
+    );
+    hardenArtifactTree(stagingDir);
+    fs.renameSync(runDir, originalHold);
+    try {
+      fs.renameSync(stagingDir, runDir);
+    } catch (error) {
+      fs.renameSync(originalHold, runDir);
+      throw error;
+    }
+    try {
+      hardenArtifactTree(originalHold);
+      fs.rmSync(originalHold, { recursive: true, force: true });
+    } catch (error) {
+      const failedInstall = path.join(transactionDir, "failed-finalized");
+      fs.renameSync(runDir, failedInstall);
+      fs.renameSync(originalHold, runDir);
+      fs.rmSync(failedInstall, { recursive: true, force: true });
+      throw error;
+    }
+    fs.rmSync(transactionDir, { recursive: true, force: true });
+    return report;
+  } catch (error) {
+    fs.rmSync(transactionDir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -657,6 +846,10 @@ function assertWeightSliceNumbers(slice: WeightSlice, label: string): void {
 function assertReportNumbers(report: RunReport): void {
   assertFiniteNumber(report.overallPct, "report.overallPct", true);
   assertFiniteNumber(report.overallCoveragePct, "report.overallCoveragePct");
+  assertFiniteNumber(
+    report.overallReportableCoveragePct,
+    "report.overallReportableCoveragePct",
+  );
   assertFiniteNumber(report.manualPending, "report.manualPending");
   for (const [type, slice] of Object.entries(report.byType)) {
     if (slice) assertWeightSliceNumbers(slice, `report.byType.${type}`);
@@ -664,6 +857,10 @@ function assertReportNumbers(report: RunReport): void {
   report.areas.forEach((area, areaIndex) => {
     assertFiniteNumber(area.areaWeight, `report.areas.${areaIndex}.areaWeight`);
     assertWeightSliceNumbers(area, `report.areas.${areaIndex}`);
+    assertFiniteNumber(
+      area.reportableCoveragePct,
+      `report.areas.${areaIndex}.reportableCoveragePct`,
+    );
     for (const [type, slice] of Object.entries(area.byType)) {
       if (slice) {
         assertWeightSliceNumbers(
@@ -685,6 +882,52 @@ function assertReportNumbers(report: RunReport): void {
       });
     });
   });
+}
+
+function hydrateReportabilityFields(report: RunReport): void {
+  for (const area of report.areas) {
+    if (
+      typeof area.reportableCoveragePct !== "number" ||
+      !Number.isFinite(area.reportableCoveragePct)
+    ) {
+      area.reportableCoveragePct =
+        area.pendingManual.length > 0
+          ? Math.min(area.coveragePct, 99.9)
+          : area.coveragePct;
+    }
+  }
+  if (
+    typeof report.overallReportableCoveragePct !== "number" ||
+    !Number.isFinite(report.overallReportableCoveragePct)
+  ) {
+    const required = report.areas.filter((area) => !area.optional);
+    const totalWeight = required.reduce(
+      (sum, area) => sum + area.areaWeight,
+      0,
+    );
+    report.overallReportableCoveragePct =
+      totalWeight > 0
+        ? Math.round(
+            (required.reduce(
+              (sum, area) =>
+                sum + area.reportableCoveragePct * area.areaWeight,
+              0,
+            ) /
+              totalWeight) *
+              10,
+          ) / 10
+        : 0;
+  }
+  if (
+    report.overallReportableCoveragePct < 100 &&
+    !report.coverageWarning
+  ) {
+    report.coverageWarning =
+      `Incomplete reportability: ${report.overallReportableCoveragePct}% complete after pending manual halves ` +
+      `(${report.overallCoveragePct}% evidence coverage); the ${
+        report.overallPct === null ? "n/a" : `${report.overallPct}%`
+      } overall score is provisional.`;
+  }
 }
 
 const VERDICT_COLOR: Record<string, string> = {
@@ -732,6 +975,7 @@ function typeTableHtml(byType: Partial<Record<RubricType, WeightSlice>>): string
 }
 
 export function writeHtmlReport(runDir: string, report: RunReport): void {
+  hydrateReportabilityFields(report);
   assertReportNumbers(report);
   const targetHref = safeHttpUrl(report.targetUrl);
   const areaRows = report.areas
@@ -741,7 +985,8 @@ export function writeHtmlReport(runDir: string, report: RunReport): void {
       <td data-label="Area"><a href="#${esc(a.area)}">${esc(a.title)}</a>${a.optional ? " <em>(optional)</em>" : ""}</td>
       <td data-label="Weight">${a.optional ? "—" : a.areaWeight}</td>
       <td data-label="Score">${a.pct === null ? "—" : a.pct + "%"}</td>
-      <td data-label="Coverage" class="${a.coveragePct < 60 ? "lowcov" : ""}">${a.coveragePct}%</td>
+      <td data-label="Evidence coverage" class="${a.coveragePct < 60 ? "lowcov" : ""}">${a.coveragePct}%</td>
+      <td data-label="Reportable coverage" class="${a.reportableCoveragePct < 100 ? "lowcov" : ""}">${a.reportableCoveragePct}%</td>
       <td data-label="Weighted points">${a.earned.toFixed(1)} / ${a.judgeable} of ${a.totalWeight}</td>
       <td data-label="Manual pending">${a.pendingManual.length}</td>
       <td data-label="Defects">${a.defects.length}</td>
@@ -792,11 +1037,11 @@ export function writeHtmlReport(runDir: string, report: RunReport): void {
             .join("<br>")}<br><em>Items depending on them are judged <code>cannot_judge</code> and routed to the manual checklist — they are not counted against the submission.</em></p>`
         : "";
       const coverageWarningHtml = a.coverageWarning
-        ? `<p class="warn area-coverage"><strong>Incomplete evidence — ${a.coveragePct}% of rubric weight judged.</strong> The ${a.pct === null ? "n/a" : `${a.pct}%`} area score is provisional and must not be read as complete capability.</p>`
+        ? `<p class="warn area-coverage"><strong>Incomplete reportability — ${a.reportableCoveragePct}% complete after pending manual halves (${a.coveragePct}% evidence coverage).</strong> The ${a.pct === null ? "n/a" : `${a.pct}%`} area score is provisional and must not be read as complete capability.</p>`
         : "";
       return `
       <section id="${esc(a.area)}">
-        <h2>${esc(a.title)} — ${a.pct === null ? "n/a" : a.pct + "%"} <small>(coverage ${a.coveragePct}% of rubric weight)</small></h2>
+        <h2>${a.reportableCoveragePct < 100 ? "Provisional score: " : ""}${esc(a.title)} — ${a.pct === null ? "n/a" : a.pct + "%"} <small>(${a.coveragePct}% evidence; ${a.reportableCoveragePct}% reportable)</small></h2>
         ${coverageWarningHtml}
         <p>${esc(a.notes)}</p>
         ${incompleteHtml}
@@ -853,13 +1098,13 @@ export function writeHtmlReport(runDir: string, report: RunReport): void {
       ? `<p class="overall withheld">Score withheld — insufficient coverage
     <span class="cov lowcov">only ${report.overallCoveragePct}% of rubric weight judged</span></p>
   <p class="warn"><strong>No headline score is reported for this run.</strong> A percentage computed over ${report.overallCoveragePct}% of the rubric is not comparable to other submissions and reads far better than it is evidenced. Provisional figure over the judged subset only: <strong>${report.overallPct === null ? "n/a" : report.overallPct + "%"}</strong>. To obtain a reportable score, work through <code>manual-checklist.md</code> and re-run <code>finalize</code>, and/or re-run the evaluation with a higher <code>--max-turns</code> or pre-authenticated personas.</p>`
-      : `<p class="overall ${report.coverageWarning ? "withheld" : ""}">${report.coverageWarning ? "Provisional overall" : "Overall"}: ${report.overallPct === null ? "n/a" : report.overallPct + "%"}
-    <span class="cov ${report.coverageWarning ? "lowcov" : ""}">${report.overallCoveragePct}% of rubric weight judged</span></p>
+      : `<p class="overall ${report.overallReportableCoveragePct < 100 ? "withheld" : ""}">${report.overallReportableCoveragePct < 100 ? "Provisional overall" : "Overall"}: ${report.overallPct === null ? "n/a" : report.overallPct + "%"}
+    <span class="cov ${report.overallReportableCoveragePct < 100 ? "lowcov" : ""}">${report.overallCoveragePct}% evidence coverage; ${report.overallReportableCoveragePct}% reportable</span></p>
   ${report.coverageWarning ? `<p class="warn"><strong>${esc(report.coverageWarning)}</strong> Read the score only with its coverage; unjudged rubric weight is not evidence of capability.</p>` : `<p><strong>Complete score coverage.</strong> All required rubric weight reached a verdict.</p>`}`
   }
   <p class="${report.manualVerificationComplete ? "" : "warn"}"><strong>Manual verification ${report.manualVerificationComplete ? "complete" : "incomplete"}.</strong> ${report.manualPending} rubric item(s) await manual verification${report.manualVerificationComplete ? "." : " — see <code>manual-checklist.md</code>."} Score coverage and complete manual verification are separate states.</p>
   ${typeTableHtml(report.byType)}
-  <table class="area-summary"><thead><tr><th>Area</th><th>Weight</th><th>Score</th><th>Coverage</th><th>Weighted points</th><th>Manual pending</th><th>Defects</th></tr></thead>
+  <table class="area-summary"><thead><tr><th>Area</th><th>Weight</th><th>Score</th><th>Evidence coverage</th><th>Reportable coverage</th><th>Weighted points</th><th>Manual pending</th><th>Defects</th></tr></thead>
   <tbody>${areaRows}</tbody></table>
   ${areaSections}
 </body></html>`;

@@ -89,11 +89,20 @@ can see — cannot be judged from this evidence and land in
 files under `evidence_refs` as paths relative to the run directory, then
 `npx --no-install tsx src/cli.ts finalize --run runs/<stamp>` folds them in.
 Each manual verdict replaces the whole criterion. Missing, escaping, or
-out-of-run evidence paths are rejected.
+out-of-run evidence paths are rejected. Unknown/already-finalized entries are
+ignored before evidence planning; the remaining operation is validated and
+committed through a private staging tree so a failed finalize leaves the source
+run unchanged.
 
 The run's `manifest.json` pins the evaluator tree. `rescore` and `finalize`
 refuse source/spec drift and write `evaluator-drift.json`; operator corrections
 to finalized criteria belong in the persisted area judgement file.
+`judge-brief` verifies the same pin before reading evidence. Legacy privacy/mode
+remediation uses `npx --no-install tsx src/cli.ts sanitize --run runs/<stamp>
+--config evalconfig.json`: it creates a private raw backup plus audit receipt,
+redacts persisted evidence/judgements/manual results and encoded/token patterns,
+validates run-contained automatic evidence paths, recursively hardens modes, and
+does not repin or rescore.
 
 ## Verdicts
 
