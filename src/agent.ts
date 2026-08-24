@@ -255,7 +255,7 @@ export async function runScenario(opts: {
                       why: String(s?.why ?? "").trim(),
                     }))
                     .filter((s: Substitution) => s.asked || s.used)
-                : [];
+                : undefined;
               content = "Scenario ended.";
               finished = true;
               break;
