@@ -106,12 +106,34 @@ export type ScenarioOutcome =
   | "feature_not_found" // agent searched but the feature does not appear to exist
   | "agent_error"; // harness-level failure (exception, refusal, turn limit)
 
+/**
+ * Something the script asked for that the agent did not use, and what it used instead.
+ *
+ * The brief has always asked for these in prose ("note what stood in for what", "do not silently
+ * reuse the seeded event as though the step succeeded"), and prose is skippable: a run substituted a
+ * seeded two-day event for a three-day fixture the spec told it to create, said nothing, and the
+ * judge scored the agenda area against dates that could not exist. Making it a required field on
+ * `done` is the difference between a rule the model may follow and a question it must answer.
+ *
+ * This records what the run did. It does not decide what anything scores.
+ */
+export interface Substitution {
+  /** What the script called for: "DevFlow Conf 2027, 3 days (May 12-14 2027)". */
+  asked: string;
+  /** What was actually used: "seeded Cicero Forum, 2 days". */
+  used: string;
+  /** Why — pre-seeded app, no creation UI found, step failed, deliberate convenience. */
+  why: string;
+}
+
 export interface ScenarioEvidence {
   scenarioId: string;
   scenarioName: string;
   outcome: ScenarioOutcome;
   summary: string;
   observations: string[];
+  /** Absent on evidence written before substitutions were captured; treat as unknown, not none. */
+  substitutions?: Substitution[];
   transcript: TranscriptEntry[];
   screenshots: ScreenshotRef[];
   startedAt: string;

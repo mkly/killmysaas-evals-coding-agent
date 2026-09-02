@@ -49,6 +49,29 @@ export function loadAreaEvidence(runDir: string, spec: Spec): ScenarioEvidence[]
   });
 }
 
+/**
+ * What the run actually exercised, spelled out for the judge.
+ *
+ * The three cases have to stay distinct. An empty list is a positive statement — the agent ran the
+ * script as written. An absent list means the question was never answered (the scenario died, or the
+ * evidence predates this field), which is not the same as "nothing was substituted" and must not be
+ * read as one. A populated list tells the judge which findings rest on scripted data and which rest
+ * on whatever the app happened to be holding.
+ */
+function renderSubstitutions(ev: ScenarioEvidence): string[] {
+  if (!ev.substitutions) {
+    return [
+      "  (not reported — this scenario did not answer the question; do not assume none occurred)",
+    ];
+  }
+  if (ev.substitutions.length === 0) {
+    return ["  (none — the agent reports it used the scripted values)"];
+  }
+  return ev.substitutions.map(
+    (s) => `  - asked: ${s.asked}\n    used:  ${s.used}\n    why:   ${s.why}`,
+  );
+}
+
 export function renderEvidence(evidence: ScenarioEvidence[], attached: Set<string>): string {
   return evidence
     .map((ev) => {
@@ -68,6 +91,8 @@ export function renderEvidence(evidence: ScenarioEvidence[], attached: Set<strin
         `agent summary: ${ev.summary}`,
         `observations:`,
         ...(ev.observations.length ? ev.observations.map((o) => `  - obs: ${o}`) : ["  (none)"]),
+        `substitutions (what the script asked for vs what was actually used):`,
+        ...renderSubstitutions(ev),
         `screenshots taken:`,
         shots || "  (none)",
         `transcript:`,

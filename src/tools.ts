@@ -9,6 +9,8 @@
  * fields open a picker instead of typing") reaches whichever model is driving.
  */
 
+import type { Substitution } from "./types.js";
+
 export interface ToolDef {
   name: string;
   description: string;
@@ -17,6 +19,20 @@ export interface ToolDef {
     properties: Record<string, unknown>;
     required?: string[];
   };
+}
+
+export function parseSubstitutions(value: unknown): Substitution[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .map((entry) => {
+      const substitution = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+      return {
+        asked: String(substitution.asked ?? "").trim(),
+        used: String(substitution.used ?? "").trim(),
+        why: String(substitution.why ?? "").trim(),
+      };
+    })
+    .filter(({ asked, used, why }) => asked || used || why);
 }
 
 export const TOOL_DEFS: ToolDef[] = [
@@ -160,8 +176,32 @@ export const TOOL_DEFS: ToolDef[] = [
           type: "string",
           description: "Concise factual summary of what happened and what was verified",
         },
+        substitutions: {
+          type: "array",
+          description:
+            "REQUIRED. Every entity the script named that you did not actually use — an event, a date range, a venue, a person, a track. Pass [] if you used exactly what the script asked for. An entity the script told you to CREATE and you did not create is a substitution, even if an equivalent already existed. This does not penalise the app: it tells the judge which of its findings rest on the scripted data and which rest on something else.",
+          items: {
+            type: "object",
+            properties: {
+              asked: {
+                type: "string",
+                description: 'What the script called for, e.g. "DevFlow Conf 2027, May 12-14 2027"',
+              },
+              used: {
+                type: "string",
+                description: 'What you used instead, e.g. "seeded Cicero Forum, 2 days"',
+              },
+              why: {
+                type: "string",
+                description:
+                  'Why, e.g. "app was pre-seeded and I did not attempt to create the fixture event"',
+              },
+            },
+            required: ["asked", "used", "why"],
+          },
+        },
       },
-      required: ["outcome", "summary"],
+      required: ["outcome", "summary", "substitutions"],
     },
   },
 ];

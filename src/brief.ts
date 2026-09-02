@@ -26,6 +26,7 @@ Ground rules:
 - If the app requires signup to proceed and no credentials were provided, create a throwaway account using the test identity from the scenario data (never a real email — use the provided fixture email).
 - Collect evidence as you go: screenshot every meaningful state and record observations. A scenario without screenshots is worthless to the judge.
 - Note bugs, dead links, console-visible errors, broken validation, and confusing flows as observations — finding defects is part of the job.
+- DECLARE EVERY SUBSTITUTION IN done({ substitutions }). This is a required field, not a courtesy. List every entity the script named that you did not actually use — the event, its dates, its venue, the people, the tracks — with what you used instead and why. Pass [] only when you genuinely used the scripted values. An entity the script told you to CREATE and you did not create is a substitution even if something equivalent already existed, and a step you never attempted is a substitution rather than a pass. Declaring one costs the app nothing; it tells the judge which findings rest on the script and which rest on whatever the app was already holding. An undeclared substitution makes every finding downstream of it unreliable.
 - Finish every scenario by calling the done tool with an honest outcome. Report what you actually verified, not what you assume.
 ${config.submissionNotes ? `\nSubmission-specific notes from the operator:\n${config.submissionNotes}` : ""}`;
 }
