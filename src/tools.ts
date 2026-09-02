@@ -9,6 +9,8 @@
  * fields open a picker instead of typing") reaches whichever model is driving.
  */
 
+import type { Substitution } from "./types.js";
+
 export interface ToolDef {
   name: string;
   description: string;
@@ -17,6 +19,20 @@ export interface ToolDef {
     properties: Record<string, unknown>;
     required?: string[];
   };
+}
+
+export function parseSubstitutions(value: unknown): Substitution[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .map((entry) => {
+      const substitution = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+      return {
+        asked: String(substitution.asked ?? "").trim(),
+        used: String(substitution.used ?? "").trim(),
+        why: String(substitution.why ?? "").trim(),
+      };
+    })
+    .filter(({ asked, used, why }) => asked || used || why);
 }
 
 export const TOOL_DEFS: ToolDef[] = [

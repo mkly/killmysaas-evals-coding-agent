@@ -13,7 +13,7 @@ import type {
 } from "./types.js";
 import { BrowserSession } from "./browser.js";
 import { FIXTURES_DIR } from "./specs.js";
-import { TOOL_DEFS } from "./tools.js";
+import { parseSubstitutions, TOOL_DEFS } from "./tools.js";
 import { browseGuidance, scenarioBrief } from "./brief.js";
 
 // Same tools the MCP server exposes to a harness agent — one definition, so the
@@ -247,15 +247,7 @@ export async function runScenario(opts: {
                 ? (input.outcome as ScenarioEvidence["outcome"])
                 : "completed";
               summary = String(input.summary ?? "");
-              substitutions = Array.isArray(input.substitutions)
-                ? input.substitutions
-                    .map((s: any) => ({
-                      asked: String(s?.asked ?? "").trim(),
-                      used: String(s?.used ?? "").trim(),
-                      why: String(s?.why ?? "").trim(),
-                    }))
-                    .filter((s: Substitution) => s.asked || s.used)
-                : undefined;
+              substitutions = parseSubstitutions(input.substitutions);
               content = "Scenario ended.";
               finished = true;
               break;

@@ -28,9 +28,9 @@ import { authStatePath } from "./auth.js";
 import { loadConfig, newRunDir } from "./config.js";
 import { loadFixtures, loadSpecs, FIXTURES_DIR } from "./specs.js";
 import { browseGuidance, scenarioBrief } from "./brief.js";
-import { TOOL_DEFS } from "./tools.js";
+import { parseSubstitutions, TOOL_DEFS } from "./tools.js";
 import { CURRENT_RUN_FILE, readCurrentRun, writeCurrentRun } from "./runstate.js";
-import type { EvalConfig, Scenario, ScreenshotRef, Spec, TranscriptEntry } from "./types.js";
+import type { EvalConfig, Scenario, ScreenshotRef, Spec, Substitution, TranscriptEntry } from "./types.js";
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "… (truncated)" : s);
 
@@ -163,6 +163,7 @@ async function startScenario(input: Record<string, any>): Promise<CallToolResult
 async function finishScenario(
   outcome: "completed" | "blocked" | "feature_not_found" | "agent_error",
   summary: string,
+  substitutions?: Substitution[],
 ): Promise<string> {
   const s = session!;
   let finalUrl: string | undefined;
@@ -185,6 +186,7 @@ async function finishScenario(
     outcome,
     summary,
     observations: s.observations,
+    substitutions,
     transcript: s.transcript,
     screenshots: s.screenshots,
     startedAt: s.startedAt,
@@ -313,7 +315,11 @@ async function dispatch(name: string, input: Record<string, any>): Promise<CallT
         const outcome = (allowed as readonly string[]).includes(String(input.outcome))
           ? (String(input.outcome) as (typeof allowed)[number])
           : "completed";
-        const msg = await finishScenario(outcome, String(input.summary ?? ""));
+        const msg = await finishScenario(
+          outcome,
+          String(input.summary ?? ""),
+          parseSubstitutions(input.substitutions),
+        );
         return text(msg);
       }
       default:
